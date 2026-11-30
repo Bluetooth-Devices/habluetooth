@@ -1,5 +1,13 @@
 # Changelog
 
+## v7.2.2 (2026-11-30)
+
+### Bug fixes
+
+
+- Only report missing capabilities when mgmt returns permission denied ([`8502893`](https://github.com/Bluetooth-Devices/habluetooth/commit/850289376fd8621543d40ab5d283bc6739f8e6ea))
+
+
 ## v7.2.1 (2026-11-27)
 
 ### Bug fixes
