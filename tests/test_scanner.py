@@ -125,7 +125,7 @@ def test_scanner_module_aliases_scanner_bleak() -> None:
 
 
 def test_create_bleak_scanner_linux_no_adapter_active() -> None:
-    """Linux + no adapter + active: ``bluez`` kwarg must be absent."""
+    """Linux + no adapter + active: ``bluez`` carries passive args only."""
     with (
         patch.object(scanner, "IS_LINUX", True),
         patch.object(scanner, "IS_MACOS", False),
@@ -133,7 +133,8 @@ def test_create_bleak_scanner_linux_no_adapter_active() -> None:
     ):
         create_bleak_scanner(None, BluetoothScanningMode.ACTIVE, None)
     kwargs = mock_scanner.call_args.kwargs
-    assert "bluez" not in kwargs
+    # An active scanner can be flipped to passive in place, which needs them.
+    assert kwargs["bluez"] == dict(scanner.PASSIVE_SCANNER_ARGS)
     assert "adapter" not in kwargs
 
 
@@ -164,7 +165,7 @@ def test_create_bleak_scanner_linux_no_adapter_passive() -> None:
 
 
 def test_create_bleak_scanner_linux_adapter_active() -> None:
-    """Linux + adapter + active: ``bluez`` carries adapter only."""
+    """Linux + adapter + active: ``bluez`` merges adapter and passive args."""
     with (
         patch.object(scanner, "IS_LINUX", True),
         patch.object(scanner, "IS_MACOS", False),
@@ -172,7 +173,8 @@ def test_create_bleak_scanner_linux_adapter_active() -> None:
     ):
         create_bleak_scanner(None, BluetoothScanningMode.ACTIVE, "hci2")
     bluez = mock_scanner.call_args.kwargs["bluez"]
-    assert bluez == {"adapter": "hci2"}
+    assert bluez == {**scanner.PASSIVE_SCANNER_ARGS, "adapter": "hci2"}
+    assert "adapter" not in scanner.PASSIVE_SCANNER_ARGS
 
 
 def test_create_bleak_scanner_linux_adapter_passive() -> None:
@@ -2461,6 +2463,67 @@ async def test_async_request_active_window_passive_fallback_on_linux() -> None:
         assert result is False
         assert scanner._scan_mode_override is None
         await scanner.async_stop()
+
+
+@pytest.mark.usefixtures("force_linux_scanner_mode")
+@pytest.mark.asyncio
+async def test_restart_during_active_window_can_flip_back_to_passive() -> None:
+    """A scanner rebuilt mid-window still has the patterns passive needs."""
+    created: list[dict[str, Any]] = []
+
+    def _factory(*_args: Any, **kwargs: Any) -> MockBleakScanner:
+        created.append(kwargs)
+        return MockBleakScanner()
+
+    with (
+        patch("habluetooth.scanner_bleak.OriginalBleakScanner", side_effect=_factory),
+        patch("habluetooth.scanner_bleak.async_reset_adapter", AsyncMock()),
+    ):
+        scanner_ = HaScanner(BluetoothScanningMode.AUTO, "hci0", "AA:BB:CC:DD:EE:FF")
+        scanner_.async_setup()
+        await scanner_.async_start()
+        assert await scanner_.async_request_active_window(3600.0) is True
+        # The watchdog restarts the scanner while the window is open.
+        await scanner_._async_restart_scanner()
+        await scanner_.async_stop()
+
+    rebuilt = created[-1]
+    assert rebuilt["scanning_mode"] == "active"
+    # bleak asserts on these when the end of the window flips it to passive.
+    assert rebuilt["bluez"] == {**scanner.PASSIVE_SCANNER_ARGS, "adapter": "hci0"}
+
+
+@pytest.mark.skipif(platform.system() != "Linux", reason="Linux only")
+@pytest.mark.asyncio
+async def test_restart_during_active_window_flips_bluez_scanner_to_passive() -> None:
+    """The real BlueZ backend accepts the flip to passive after a mid-window restart."""
+    bluez_manager = MagicMock()
+    bluez_manager.active_scan = AsyncMock(return_value=AsyncMock())
+    bluez_manager.passive_scan = AsyncMock(return_value=AsyncMock())
+
+    with (
+        patch(
+            "bleak.backends.bluezdbus.scanner.get_global_bluez_manager",
+            AsyncMock(return_value=bluez_manager),
+        ),
+        patch("habluetooth.scanner_bleak.async_reset_adapter", AsyncMock()),
+    ):
+        scanner_ = HaScanner(BluetoothScanningMode.AUTO, "hci0", "AA:BB:CC:DD:EE:FF")
+        scanner_.async_setup()
+        await scanner_.async_start()
+        assert await scanner_.async_request_active_window(3600.0) is True
+        # The watchdog restarts the scanner while the window is open.
+        await scanner_._async_restart_scanner()
+        assert scanner_._active_window_handle is not None
+        scanner_._active_window_handle.cancel()
+        scanner_._active_window_handle = None
+        await scanner_._async_end_active_window()
+        assert scanner_.scanning is True
+        assert scanner_.current_mode is BluetoothScanningMode.PASSIVE
+        await scanner_.async_stop()
+
+    assert bluez_manager.passive_scan.await_count == 2
+    assert bluez_manager.active_scan.await_count == 2
 
 
 @pytest.mark.usefixtures("force_linux_scanner_mode")
