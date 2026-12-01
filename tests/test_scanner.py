@@ -60,7 +60,7 @@ IS_POSIX = 'os.name == "posix"'
 NOT_POSIX = 'os.name != "posix"'
 if platform.system() != "Linux":
     # ``bleak.args.bluez`` may not be importable off Linux; mimic the shape
-    # so the production ``if bluez_args:`` truthy check still fires.
+    # so tests can compare the ``bluez`` kwarg against it.
     scanner.PASSIVE_SCANNER_ARGS = {"or_patterns": [(0, 0x01, b"\x06")]}
 # If the adapter is in a stuck state the following errors are raised:
 NEED_RESET_ERRORS = [
