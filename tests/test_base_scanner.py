@@ -4,8 +4,9 @@ from __future__ import annotations
 
 import asyncio
 import time
+from contextlib import contextmanager
 from datetime import timedelta
-from typing import Any
+from typing import TYPE_CHECKING, Any
 from unittest.mock import ANY, MagicMock, Mock, patch
 
 import pytest
@@ -30,6 +31,7 @@ from habluetooth import (
 from habluetooth.const import (
     CONNECTABLE_FALLBACK_MAXIMUM_STALE_ADVERTISEMENT_SECONDS,
     FALLBACK_MAXIMUM_STALE_ADVERTISEMENT_SECONDS,
+    MAX_MERGED_MANUFACTURER_IDS,
     SCANNER_WATCHDOG_INTERVAL,
     SCANNER_WATCHDOG_TIMEOUT,
 )
@@ -50,6 +52,9 @@ from . import (
     InjectableRemoteScanner as FakeScanner,
 )
 from .conftest import FakeBluetoothAdapters, MockBluetoothManagerWithCallbacks
+
+if TYPE_CHECKING:
+    from collections.abc import Iterator
 
 
 @pytest.mark.parametrize("name_2", [None, "w"])
@@ -1528,3 +1533,249 @@ async def test_set_mode_noop_when_unchanged() -> None:
         # Repeating same value is a no-op.
         scanner.set_current_mode(BluetoothScanningMode.PASSIVE)
         assert notify.call_count == 2
+
+
+_ROTATING_ADDRESS = "44:44:33:11:23:45"
+_ROTATING_DEVICE = generate_ble_device(_ROTATING_ADDRESS, "TP357")
+
+
+@contextmanager
+def _registered_scanner(source: str = "esp32") -> Iterator[FakeScanner]:
+    """Register a non-connectable remote scanner for the test."""
+    connector = HaBluetoothConnector(
+        MockBleakClient, "mock_bleak_client", lambda: False
+    )
+    scanner = FakeScanner(source, source, connector, False)
+    unsetup = scanner.async_setup()
+    cancel = get_manager().async_register_scanner(scanner)
+    try:
+        yield scanner
+    finally:
+        cancel()
+        unsetup()
+
+
+def _inject(
+    scanner: FakeScanner,
+    manufacturer_data: dict[int, bytes],
+    *,
+    raw: bool = False,
+    rssi: int = -60,
+) -> None:
+    """Send one packet with the given manufacturer data through the scanner."""
+    if not raw:
+        scanner.inject_advertisement(
+            _ROTATING_DEVICE,
+            generate_advertisement_data(
+                local_name="TP357", manufacturer_data=manufacturer_data, rssi=rssi
+            ),
+        )
+        return
+    adv = b"\x02\x01\x06"
+    for company_id, value in manufacturer_data.items():
+        adv += bytes((len(value) + 3, 0xFF)) + company_id.to_bytes(2, "little") + value
+    scanner.inject_raw_advertisement(_ROTATING_ADDRESS, rssi, adv)
+
+
+def _merged(scanner: FakeScanner) -> dict[int, bytes]:
+    """Return the stored merged data itself, so tests can check identity."""
+    return scanner._previous_service_info[_ROTATING_ADDRESS].manufacturer_data
+
+
+@pytest.mark.parametrize("raw", [True, False])
+@pytest.mark.usefixtures("enable_bluetooth")
+@pytest.mark.asyncio
+async def test_returning_manufacturer_id_is_newest_and_dispatched(raw: bool) -> None:
+    """
+    A reading that comes back in the company ID moves to the end and reaches callbacks.
+
+    Some devices (ThermoPro, Inkbird, SensorPush) put the reading in the company
+    ID, so the merged data already holds a reading that comes back.
+    """
+    manager = get_manager()
+    discovered: list[Any] = []
+    with (
+        _registered_scanner() as scanner,
+        patch.object(manager, "_subclass_discover_info", discovered.append),
+    ):
+        _inject(scanner, {0x01C2: b"\x00\x25\x22"}, raw=raw)
+        _inject(scanner, {0x02C2: b"\x00\x25\x22"}, raw=raw)
+        assert list(_merged(scanner)) == [0x01C2, 0x02C2]
+        _inject(scanner, {0x01C2: b"\x00\x25\x22"}, raw=raw)
+        merged = _merged(scanner)
+        assert list(merged) == [0x02C2, 0x01C2]
+        assert merged == {0x01C2: b"\x00\x25\x22", 0x02C2: b"\x00\x25\x22"}
+        assert len(discovered) == 3
+        assert list(discovered[-1].manufacturer_data)[-1] == 0x01C2
+
+        # The same reading again changes nothing and is not dispatched.
+        _inject(scanner, {0x01C2: b"\x00\x25\x22"}, raw=raw)
+        assert _merged(scanner) is merged
+        assert len(discovered) == 3
+
+
+_BASE_MANUFACTURER_DATA = {1: b"\x01", 2: b"\x02", 3: b"\x03", 4: b"\x04"}
+
+
+@pytest.mark.parametrize(
+    ("packet", "expected_ids", "same_object"),
+    [
+        # Already the newest tail with the same values: unchanged object.
+        ({4: b"\x04"}, [1, 2, 3, 4], True),
+        ({3: b"\x03", 4: b"\x04"}, [1, 2, 3, 4], True),
+        (_BASE_MANUFACTURER_DATA, [1, 2, 3, 4], True),
+        # No manufacturer data: unchanged object.
+        ({}, [1, 2, 3, 4], True),
+        # A merged reading that is not last moves to the end.
+        ({1: b"\x01"}, [2, 3, 4, 1], False),
+        # A changed value moves to the end too.
+        ({2: b"\x22"}, [1, 3, 4, 2], False),
+        # Multi-ID packets keep packet order at the tail.
+        ({4: b"\x04", 3: b"\x03"}, [1, 2, 4, 3], False),
+        ({2: b"\x02", 5: b"\x05"}, [1, 3, 4, 2, 5], False),
+        ({4: b"\x04", 3: b"\x03", 2: b"\x02", 1: b"\x01"}, [4, 3, 2, 1], False),
+        # More IDs than merged: a plain merge, packet order last.
+        ({i: bytes([i]) for i in range(5, 10)}, list(range(1, 10)), False),
+    ],
+)
+@pytest.mark.usefixtures("enable_bluetooth")
+@pytest.mark.asyncio
+async def test_merge_manufacturer_data_newest_last(
+    packet: dict[int, bytes],
+    expected_ids: list[int],
+    same_object: bool,
+) -> None:
+    """Test the merged manufacturer data keeps the newest packet's company IDs last."""
+    with _registered_scanner() as scanner:
+        _inject(scanner, _BASE_MANUFACTURER_DATA)
+        merged = _merged(scanner)
+        _inject(scanner, packet)
+        assert list(_merged(scanner)) == expected_ids
+        assert _merged(scanner) == {**_BASE_MANUFACTURER_DATA, **packet}
+        assert (_merged(scanner) is merged) is same_object
+
+
+@pytest.mark.usefixtures("enable_bluetooth")
+@pytest.mark.asyncio
+async def test_returning_manufacturer_id_from_non_owner_not_dispatched() -> None:
+    """A reading that comes back through a weaker, non-owner scanner is dropped."""
+    manager = get_manager()
+    discovered: list[Any] = []
+    with (
+        _registered_scanner("owner") as owner,
+        _registered_scanner("other") as other,
+        patch.object(manager, "_subclass_discover_info", discovered.append),
+    ):
+        _inject(owner, {0x01C2: b"\x01"}, raw=True, rssi=-50)
+        _inject(other, {0x01C2: b"\x01"}, raw=True, rssi=-90)
+        _inject(owner, {0x02C2: b"\x01"}, raw=True, rssi=-50)
+        assert len(discovered) == 2
+        # The weaker scanner catches up, then repeats the older reading late.
+        # Its reorder must not reach callbacks.
+        _inject(other, {0x02C2: b"\x01"}, raw=True, rssi=-90)
+        _inject(other, {0x01C2: b"\x01"}, raw=True, rssi=-90)
+        assert len(discovered) == 2
+        assert list(discovered[-1].manufacturer_data)[-1] == 0x02C2
+
+
+@pytest.mark.usefixtures("enable_bluetooth")
+@pytest.mark.asyncio
+async def test_merged_manufacturer_data_drops_least_recently_seen() -> None:
+    """The merged data keeps at most the most recently seen company IDs."""
+    with _registered_scanner() as scanner:
+        _inject(scanner, {0xFFFF: b"\x01"})
+        for reading in range(MAX_MERGED_MANUFACTURER_IDS + 10):
+            _inject(scanner, {reading: b"\x02"})
+            # A company ID the device keeps sending is never dropped.
+            _inject(scanner, {0xFFFF: b"\x01"})
+        merged = _merged(scanner)
+        assert len(merged) == MAX_MERGED_MANUFACTURER_IDS
+        assert list(merged)[-1] == 0xFFFF
+        assert list(merged)[:-1] == list(
+            range(10 + 1, MAX_MERGED_MANUFACTURER_IDS + 10)
+        )
+
+
+@pytest.mark.parametrize("raw", [True, False])
+@pytest.mark.usefixtures("enable_bluetooth")
+@pytest.mark.asyncio
+async def test_returning_reading_behind_constant_id_dispatched(raw: bool) -> None:
+    """A reading that comes back before an unchanged last ID still reaches callbacks."""
+    manager = get_manager()
+    discovered: list[Any] = []
+    with (
+        _registered_scanner() as scanner,
+        patch.object(manager, "_subclass_discover_info", discovered.append),
+    ):
+        _inject(scanner, {0x0A: b"\x01", 0xFF: b"\x00"}, raw=raw)
+        _inject(scanner, {0x0B: b"\x01", 0xFF: b"\x00"}, raw=raw)
+        _inject(scanner, {0x0A: b"\x01", 0xFF: b"\x00"}, raw=raw)
+        assert list(_merged(scanner)) == [0x0B, 0x0A, 0xFF]
+        assert len(discovered) == 3
+
+
+@pytest.mark.usefixtures("enable_bluetooth")
+@pytest.mark.asyncio
+async def test_restored_manufacturer_data_keeps_newest_ids() -> None:
+    """History saved before the cap is trimmed to the last company IDs on restore."""
+    history = DiscoveredDeviceAdvertisementData(
+        connectable=False,
+        expire_seconds=FALLBACK_MAXIMUM_STALE_ADVERTISEMENT_SECONDS,
+        discovered_device_advertisement_datas={
+            _ROTATING_ADDRESS: (
+                _ROTATING_DEVICE,
+                generate_advertisement_data(
+                    manufacturer_data=dict.fromkeys(range(40), b"\x01")
+                ),
+            )
+        },
+        discovered_device_timestamps={_ROTATING_ADDRESS: monotonic_time_coarse()},
+        discovered_device_raw={_ROTATING_ADDRESS: b"\x02\x01\x06"},
+    )
+    expected = list(range(40 - MAX_MERGED_MANUFACTURER_IDS, 40))
+    with _registered_scanner() as scanner:
+        scanner.restore_discovered_devices(history)
+        assert list(_merged(scanner)) == expected
+        # The next packet is parsed even if its raw bytes repeat.
+        assert scanner._previous_service_info[_ROTATING_ADDRESS].raw is None
+        _, adv = scanner.discovered_devices_and_advertisement_data[_ROTATING_ADDRESS]
+        assert list(adv.manufacturer_data) == expected
+        serialized = scanner.serialize_discovered_devices()
+        _, saved = serialized.discovered_device_advertisement_datas[_ROTATING_ADDRESS]
+        assert list(saved.manufacturer_data) == expected
+
+
+@pytest.mark.usefixtures("enable_bluetooth")
+@pytest.mark.asyncio
+async def test_same_manufacturer_data_from_new_owner_not_dispatched() -> None:
+    """The same entries in the same order from a stronger scanner are not dispatched."""
+    manager = get_manager()
+    discovered: list[Any] = []
+    with (
+        _registered_scanner("weak") as weak,
+        _registered_scanner("strong") as strong,
+        patch.object(manager, "_subclass_discover_info", discovered.append),
+    ):
+        _inject(weak, {0x0A: b"\x01", 0xFF: b"\x00"}, rssi=-90)
+        _inject(strong, {0x0A: b"\x01", 0xFF: b"\x00"}, rssi=-40)
+        assert len(discovered) == 1
+
+
+@pytest.mark.usefixtures("enable_bluetooth")
+@pytest.mark.asyncio
+async def test_new_owner_with_other_order_not_dispatched() -> None:
+    """Another scanner's order for the same entries is not a newer reading."""
+    manager = get_manager()
+    discovered: list[Any] = []
+    with (
+        _registered_scanner("weak") as weak,
+        _registered_scanner("strong") as strong,
+        patch.object(manager, "_subclass_discover_info", discovered.append),
+    ):
+        _inject(weak, {0x0A: b"\x01"}, rssi=-90)
+        _inject(weak, {0x0B: b"\x01"}, rssi=-90)
+        _inject(weak, {0x0A: b"\x01"}, rssi=-90)
+        assert len(discovered) == 3
+        # The stronger scanner caught the same readings in another order.
+        _inject(strong, {0x0A: b"\x01", 0x0B: b"\x01"}, rssi=-40)
+        assert len(discovered) == 3

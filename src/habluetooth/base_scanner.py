@@ -18,6 +18,7 @@ from .central_manager import get_manager
 from .const import (
     CALLBACK_TYPE,
     CONNECTABLE_FALLBACK_MAXIMUM_STALE_ADVERTISEMENT_SECONDS,
+    MAX_MERGED_MANUFACTURER_IDS,
     SCANNER_WATCHDOG_INTERVAL,
     SCANNER_WATCHDOG_TIMEOUT,
 )
@@ -46,6 +47,70 @@ _bytes = bytes
 _float = float
 _int = int
 _str = str
+_ManufacturerData = dict[int, bytes]
+
+
+def _same_order(prev: _ManufacturerData, new: _ManufacturerData) -> bool:
+    """Return whether ``prev`` and ``new``, with the same keys, order them alike."""
+    prev_ids = iter(prev)
+    for id_ in new:  # noqa: SIM110
+        if next(prev_ids) != id_:
+            return False
+    return True
+
+
+def _is_newest_tail(prev: _ManufacturerData, new: _ManufacturerData) -> bool:
+    """Return whether every entry of ``new`` is the newest tail of ``prev``."""
+    new_len = len(new)
+    prev_len = len(prev)
+    if new_len > prev_len:
+        return False
+    for id_, value in new.items():
+        if prev.get(id_) != value:
+            return False
+    if prev_len == 1:
+        return True
+    if new_len == prev_len:
+        return _same_order(prev, new)
+    # Loops, not all() or reversed(): Cython calls those generically.
+    prev_ids = prev.__reversed__()
+    if new_len == 1:
+        # id_ is the packet's only company ID.
+        return next(prev_ids) == id_
+    for id_ in new.__reversed__():  # noqa: SIM110
+        if next(prev_ids) != id_:
+            return False
+    return True
+
+
+def _merge_manufacturer_data(
+    prev: _ManufacturerData, new: _ManufacturerData
+) -> _ManufacturerData:
+    """
+    Merge like BlueZ does, but newest last and only the newest company IDs.
+
+    Some devices put their reading in the company ID, so a reading that comes
+    back is already merged and only the order shows it is the newest one. The
+    manager relies on this order (see ``_manufacturer_data_changed``).
+    Those devices also add a company ID per reading, so only the
+    ``MAX_MERGED_MANUFACTURER_IDS`` most recently seen are kept. Service data
+    is not reordered: no device puts its reading in the UUID.
+
+    Returns ``prev`` itself when the packet already is its newest tail, so an
+    unchanged device keeps the same object.
+    """
+    if _is_newest_tail(prev, new):
+        return prev
+    merged = prev.copy()
+    for id_, value in new.items():
+        merged.pop(id_, None)
+        merged[id_] = value
+    while len(merged) > MAX_MERGED_MANUFACTURER_IDS:
+        # The least recently seen company ID is first.
+        for oldest in merged:  # noqa: B007 # pragma: no branch
+            break
+        del merged[oldest]
+    return merged
 
 
 class BaseHaScanner:
@@ -435,8 +500,25 @@ class BaseHaScanner:
     ) -> None:
         """Restore discovered devices from a previous run."""
         discovered_device_timestamps = history.discovered_device_timestamps
-        self._previous_service_info = {
-            address: BluetoothServiceInfoBleak(
+        raw_history = history.discovered_device_raw
+        saved = history.discovered_device_advertisement_datas
+        previous_service_info: dict[str, BluetoothServiceInfoBleak] = {}
+        for address, (device, saved_adv) in saved.items():
+            adv = saved_adv
+            raw = raw_history.get(address)
+            if len(adv.manufacturer_data) > MAX_MERGED_MANUFACTURER_IDS:
+                # History saved before the cap: keep the last company IDs, and
+                # parse the next packet even if its raw bytes repeat, since
+                # its company ID may be one that was dropped.
+                adv = adv._replace(
+                    manufacturer_data=dict(
+                        list(adv.manufacturer_data.items())[
+                            -MAX_MERGED_MANUFACTURER_IDS:
+                        ]
+                    )
+                )
+                raw = None
+            previous_service_info[address] = BluetoothServiceInfoBleak(
                 device.name or address,
                 address,
                 adv.rssi,
@@ -449,13 +531,9 @@ class BaseHaScanner:
                 self.connectable,
                 discovered_device_timestamps[address],
                 adv.tx_power,
-                history.discovered_device_raw.get(address),
+                raw,
             )
-            for address, (
-                device,
-                adv,
-            ) in history.discovered_device_advertisement_datas.items()
-        }
+        self._previous_service_info = previous_service_info
         # Expire anything that is too old
         self._async_expire_devices()
         # Seed the cross-scanner name cache with each restored entry so that
@@ -696,17 +774,9 @@ class BaseHaScanner:
                 has_manufacturer_data
                 and manufacturer_data is not prev_info.manufacturer_data
             ):
-                for id_, sub_value in manufacturer_data.items():
-                    if (
-                        super_value := prev_info.manufacturer_data.get(id_)
-                    ) is None or super_value != sub_value:
-                        info.manufacturer_data = {
-                            **prev_info.manufacturer_data,
-                            **manufacturer_data,
-                        }
-                        break
-                else:
-                    info.manufacturer_data = prev_info.manufacturer_data
+                info.manufacturer_data = _merge_manufacturer_data(
+                    prev_info.manufacturer_data, manufacturer_data
+                )
             elif not has_manufacturer_data:
                 info.manufacturer_data = prev_info.manufacturer_data
             else:
