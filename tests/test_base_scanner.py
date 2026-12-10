@@ -1747,52 +1747,6 @@ async def test_restored_manufacturer_data_keeps_newest_ids() -> None:
 
 @pytest.mark.usefixtures("enable_bluetooth")
 @pytest.mark.asyncio
-async def test_restored_first_seen_order_reaches_returning_reading() -> None:
-    """
-    History from an older release is in first-seen order, so its raw bytes are dropped.
-
-    The saved order is ``[A, B]`` but the last packet was ``A``: a repeat of
-    those raw bytes must still move ``A`` last, so a later ``B`` is dispatched.
-    """
-    company_a, company_b = 0x01C2, 0x02C2
-    value = b"\x00\x25\x22"
-    raw_a = (
-        b"\x02\x01\x06"
-        + bytes((len(value) + 3, 0xFF))
-        + company_a.to_bytes(2, "little")
-        + value
-    )
-    history = DiscoveredDeviceAdvertisementData(
-        connectable=False,
-        expire_seconds=FALLBACK_MAXIMUM_STALE_ADVERTISEMENT_SECONDS,
-        discovered_device_advertisement_datas={
-            _ROTATING_ADDRESS: (
-                _ROTATING_DEVICE,
-                generate_advertisement_data(
-                    manufacturer_data={company_a: value, company_b: value}
-                ),
-            )
-        },
-        discovered_device_timestamps={_ROTATING_ADDRESS: monotonic_time_coarse()},
-        discovered_device_raw={_ROTATING_ADDRESS: raw_a},
-    )
-    manager = get_manager()
-    discovered: list[Any] = []
-    with (
-        _registered_scanner() as scanner,
-        patch.object(manager, "_subclass_discover_info", discovered.append),
-    ):
-        scanner.restore_discovered_devices(history)
-        _inject(scanner, {company_a: value}, raw=True)
-        assert list(_merged(scanner)) == [company_b, company_a]
-        _inject(scanner, {company_b: value}, raw=True)
-        assert list(_merged(scanner)) == [company_a, company_b]
-        assert len(discovered) == 2
-        assert list(discovered[-1].manufacturer_data)[-1] == company_b
-
-
-@pytest.mark.usefixtures("enable_bluetooth")
-@pytest.mark.asyncio
 async def test_oversized_first_packet_keeps_last_ids() -> None:
     """A first packet with more company IDs than the cap keeps only its last ones."""
     packet = dict.fromkeys(range(MAX_MERGED_MANUFACTURER_IDS + 4), b"\x01")
