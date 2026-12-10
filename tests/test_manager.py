@@ -5510,3 +5510,31 @@ async def test_event_driven_registrations_are_counted(
     _inject_event_payload(address, b"\x03", -50, start + 10, HCI0_SOURCE_ADDRESS)
     _inject_event_payload(address, b"\x04", -90, start + 15, HCI1_SOURCE_ADDRESS)
     assert _last_payload(address) == b"\x03"
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("enable_bluetooth")
+async def test_apple_proximity_pairing_not_filtered(
+    register_hci0_scanner: None,
+) -> None:
+    """Apple proximity pairing (0x07) adverts pass the Apple noise filter."""
+    manager = get_manager()
+    address = "44:44:33:11:23:48"
+    device = generate_ble_device(address, "airpods")
+    seen: list[BluetoothServiceInfoBleak] = []
+    cancel = manager.async_register_advertisement_callback(seen.append, address)
+
+    noise = generate_advertisement_data(
+        manufacturer_data={76: b"\x01\x00"}, service_uuids=[]
+    )
+    inject_advertisement_with_source(device, noise, "hci0")
+    assert not seen
+    assert address not in manager._all_history
+
+    proximity_pairing = generate_advertisement_data(
+        manufacturer_data={76: b"\x07\x19" + bytes(25)}, service_uuids=[]
+    )
+    inject_advertisement_with_source(device, proximity_pairing, "hci0")
+    assert len(seen) == 1
+    assert address in manager._all_history
+    cancel()
