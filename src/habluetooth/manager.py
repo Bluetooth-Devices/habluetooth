@@ -85,6 +85,7 @@ FILTER_UUIDS = "UUIDs"
 APPLE_MFR_ID = 76
 APPLE_IBEACON_START_BYTE = 0x02  # iBeacon (tilt_ble)
 APPLE_HOMEKIT_START_BYTE = 0x06  # homekit_controller
+APPLE_PROXIMITY_PAIRING_START_BYTE = 0x07  # AirPods and other Apple accessories
 APPLE_DEVICE_ID_START_BYTE = 0x10  # bluetooth_le_tracker
 APPLE_HOMEKIT_NOTIFY_START_BYTE = 0x11  # homekit_controller
 APPLE_FINDMY_START_BYTE = 0x12  # FindMy network advertisements
@@ -1296,6 +1297,7 @@ class BluetoothManager:
             if apple_cstr[0] not in {
                 APPLE_IBEACON_START_BYTE,
                 APPLE_HOMEKIT_START_BYTE,
+                APPLE_PROXIMITY_PAIRING_START_BYTE,
                 APPLE_HOMEKIT_NOTIFY_START_BYTE,
                 APPLE_DEVICE_ID_START_BYTE,
                 APPLE_FINDMY_START_BYTE,

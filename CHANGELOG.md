@@ -1,5 +1,13 @@
 # Changelog
 
+## v7.3.0 (2026-12-10)
+
+### Features
+
+
+- Include apple proximity pairing packets in wanted adverts ([`e051003`](https://github.com/Bluetooth-Devices/habluetooth/commit/e0510034addda3e8cd2c32114eac9246c308a66a))
+
+
 ## v7.2.2 (2026-11-30)
 
 ### Bug fixes
