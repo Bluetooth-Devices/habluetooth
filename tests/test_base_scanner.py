@@ -31,6 +31,7 @@ from habluetooth import (
 from habluetooth.const import (
     CONNECTABLE_FALLBACK_MAXIMUM_STALE_ADVERTISEMENT_SECONDS,
     FALLBACK_MAXIMUM_STALE_ADVERTISEMENT_SECONDS,
+    MAX_MERGED_MANUFACTURER_IDS,
     SCANNER_WATCHDOG_INTERVAL,
     SCANNER_WATCHDOG_TIMEOUT,
 )
@@ -1695,3 +1696,21 @@ async def test_returning_manufacturer_id_from_non_owner_not_dispatched() -> None
         _inject(other, {0x01C2: b"\x01"}, raw=True, rssi=-90)
         assert len(discovered) == 2
         assert list(discovered[-1].manufacturer_data)[-1] == 0x02C2
+
+
+@pytest.mark.usefixtures("enable_bluetooth")
+@pytest.mark.asyncio
+async def test_merged_manufacturer_data_drops_least_recently_seen() -> None:
+    """The merged data keeps at most the most recently seen company IDs."""
+    with _registered_scanner() as scanner:
+        _inject(scanner, {0xFFFF: b"\x01"})
+        for reading in range(MAX_MERGED_MANUFACTURER_IDS + 10):
+            _inject(scanner, {reading: b"\x02"})
+            # A company ID the device keeps sending is never dropped.
+            _inject(scanner, {0xFFFF: b"\x01"})
+        merged = _merged(scanner)
+        assert len(merged) == MAX_MERGED_MANUFACTURER_IDS
+        assert list(merged)[-1] == 0xFFFF
+        assert list(merged)[:-1] == list(
+            range(10 + 1, MAX_MERGED_MANUFACTURER_IDS + 10)
+        )

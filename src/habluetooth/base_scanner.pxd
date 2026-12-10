@@ -10,8 +10,11 @@ cdef object BluetoothServiceInfoBleak
 cdef object AdvertisementData
 cdef object BLEDevice
 cdef bint TYPE_CHECKING
+cdef Py_ssize_t MAX_MERGED_MANUFACTURER_IDS
 
-@cython.locals(merged=dict)
+cdef bint _is_newest_tail(dict prev, dict new)
+
+@cython.locals(merged=dict, excess=Py_ssize_t)
 cdef dict _merge_manufacturer_data(dict prev, dict new)
 
 cdef class BaseHaScanner:

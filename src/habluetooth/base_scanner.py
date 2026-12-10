@@ -18,6 +18,7 @@ from .central_manager import get_manager
 from .const import (
     CALLBACK_TYPE,
     CONNECTABLE_FALLBACK_MAXIMUM_STALE_ADVERTISEMENT_SECONDS,
+    MAX_MERGED_MANUFACTURER_IDS,
     SCANNER_WATCHDOG_INTERVAL,
     SCANNER_WATCHDOG_TIMEOUT,
 )
@@ -49,43 +50,52 @@ _str = str
 _ManufacturerData = dict[int, bytes]
 
 
+def _is_newest_tail(prev: _ManufacturerData, new: _ManufacturerData) -> bool:
+    """Return whether every entry of ``new`` is the newest tail of ``prev``."""
+    if len(new) > len(prev):
+        return False
+    for id_, value in new.items():
+        if prev.get(id_) != value:
+            return False
+    if len(prev) == 1:
+        return True
+    prev_ids = reversed(prev)
+    if len(new) == 1:
+        # id_ is the packet's only company ID.
+        return next(prev_ids) == id_
+    # A loop, not all(): Cython builds a generator closure for that.
+    for id_ in reversed(new):  # noqa: SIM110
+        if next(prev_ids) != id_:
+            return False
+    return True
+
+
 def _merge_manufacturer_data(
     prev: _ManufacturerData, new: _ManufacturerData
 ) -> _ManufacturerData:
     """
-    Merge like BlueZ does, but move the packet's company IDs to the end.
+    Merge like BlueZ does, but newest last and only the newest company IDs.
 
     Some devices put their reading in the company ID, so a reading that comes
     back is already merged and only the order shows it is the newest one. The
     manager relies on this order (see ``_newest_manufacturer_data_changed``).
-    Service data is not reordered: no device puts its reading in the UUID.
+    Those devices also add a company ID per reading, so only the
+    ``MAX_MERGED_MANUFACTURER_IDS`` most recently seen are kept. Service data
+    is not reordered: no device puts its reading in the UUID.
 
     Returns ``prev`` itself when the packet already is its newest tail, so an
     unchanged device keeps the same object.
     """
-    if len(new) <= len(prev):
-        for id_, value in new.items():
-            if prev.get(id_) != value:
-                break
-        else:
-            # Every entry is merged already; reuse prev if they are its tail.
-            if len(prev) == 1:
-                return prev
-            prev_ids = reversed(prev)
-            if len(new) == 1:
-                # id_ is the packet's only company ID.
-                if next(prev_ids) == id_:
-                    return prev
-            else:
-                for id_ in reversed(new):
-                    if next(prev_ids) != id_:
-                        break
-                else:
-                    return prev
+    if _is_newest_tail(prev, new):
+        return prev
     merged = prev.copy()
     for id_, value in new.items():
         merged.pop(id_, None)
         merged[id_] = value
+    if (excess := len(merged) - MAX_MERGED_MANUFACTURER_IDS) > 0:
+        # The least recently seen company IDs are first.
+        for id_ in list(merged)[:excess]:
+            del merged[id_]
     return merged
 
 
