@@ -1,5 +1,37 @@
 # Changelog
 
+## v7.2.2 (2026-11-30)
+
+### Bug fixes
+
+
+- Only report missing capabilities when mgmt returns permission denied ([`8502893`](https://github.com/Bluetooth-Devices/habluetooth/commit/850289376fd8621543d40ab5d283bc6739f8e6ea))
+
+
+## v7.2.1 (2026-11-27)
+
+### Bug fixes
+
+
+- Keep newer event-driven data when another scanner repeats an older payload ([`786bea5`](https://github.com/Bluetooth-Devices/habluetooth/commit/786bea55bb91eb5306733d866420589c0430745a))
+
+
+## v7.2.0 (2026-11-26)
+
+### Features
+
+
+- Take new payloads of event-driven devices from any scanner ([`898e8d2`](https://github.com/Bluetooth-Devices/habluetooth/commit/898e8d20977eaf1303bde9906c95675be2b76c46))
+
+
+## v7.1.3 (2026-11-16)
+
+### Bug fixes
+
+
+- Only warn about missing bluetooth management permissions when an adapter exists ([`2ccc43e`](https://github.com/Bluetooth-Devices/habluetooth/commit/2ccc43eaffcb45530e252d4463c3ffd5fd257bf3))
+
+
 ## v7.1.2 (2026-09-22)
 
 ### Bug fixes
