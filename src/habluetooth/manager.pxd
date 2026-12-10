@@ -31,7 +31,6 @@ cdef unsigned char APPLE_FINDMY_START_BYTE
 
 cdef object APPLE_MFR_ID
 
-@cython.locals(newest_id=object)
 cdef bint _newest_manufacturer_data_changed(dict new, dict old)
 
 @cython.locals(uuids=set)

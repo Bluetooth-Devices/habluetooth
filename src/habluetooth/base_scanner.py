@@ -50,21 +50,34 @@ _str = str
 _ManufacturerData = dict[int, bytes]
 
 
+def _same_order(prev: _ManufacturerData, new: _ManufacturerData) -> bool:
+    """Return whether ``prev`` and ``new``, with the same keys, order them alike."""
+    prev_ids = iter(prev)
+    for id_ in new:  # noqa: SIM110
+        if next(prev_ids) != id_:
+            return False
+    return True
+
+
 def _is_newest_tail(prev: _ManufacturerData, new: _ManufacturerData) -> bool:
     """Return whether every entry of ``new`` is the newest tail of ``prev``."""
-    if len(new) > len(prev):
+    new_len = len(new)
+    prev_len = len(prev)
+    if new_len > prev_len:
         return False
     for id_, value in new.items():
         if prev.get(id_) != value:
             return False
-    if len(prev) == 1:
+    if prev_len == 1:
         return True
-    prev_ids = reversed(prev)
-    if len(new) == 1:
+    if new_len == prev_len:
+        return _same_order(prev, new)
+    # Loops, not all() or reversed(): Cython calls those generically.
+    prev_ids = prev.__reversed__()
+    if new_len == 1:
         # id_ is the packet's only company ID.
         return next(prev_ids) == id_
-    # A loop, not all(): Cython builds a generator closure for that.
-    for id_ in reversed(new):  # noqa: SIM110
+    for id_ in new.__reversed__():  # noqa: SIM110
         if next(prev_ids) != id_:
             return False
     return True
@@ -94,7 +107,9 @@ def _merge_manufacturer_data(
         merged[id_] = value
     while len(merged) > MAX_MERGED_MANUFACTURER_IDS:
         # The least recently seen company ID is first.
-        del merged[next(iter(merged))]
+        for oldest in merged:  # noqa: B007 # pragma: no branch
+            break
+        del merged[oldest]
     return merged
 
 

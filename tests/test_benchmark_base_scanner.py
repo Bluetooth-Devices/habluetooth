@@ -1372,3 +1372,18 @@ async def test_inject_100_alternating_manufacturer_ids(
             for i in range(100)
         ],
     )
+
+
+@pytest.mark.usefixtures("enable_bluetooth")
+@pytest.mark.asyncio
+async def test_inject_100_same_two_manufacturer_ids_new_dicts(
+    benchmark: BenchmarkFixture,
+) -> None:
+    """A device that sends the same two company IDs, parsed into a new dict."""
+    await _bench_manufacturer_packets(
+        benchmark,
+        [
+            {0x004C: b"\x02\x15" + bytes(21), 0xEC88: b"\x00\x03\x5a\x1b\x64\x00"}
+            for _ in range(100)
+        ],
+    )

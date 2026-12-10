@@ -125,18 +125,15 @@ def _newest_manufacturer_data_changed(
     """
     Return whether the newest entry differs; scanners keep it last.
 
-    A cheap check before the full dict compare: a reading that comes back in
-    the company ID has equal contents but a new last key. With one key or none
-    the full compare is already cheap. The bleak/D-Bus path keeps BlueZ's
-    first-seen order, which is stable, so its last key only changes when a
-    new key arrives.
+    Checked before the full compare, which misses a reordered dict and walks
+    every entry before reaching the newest one.
     """
     if len(new) < 2:
         return False
-    newest_id = next(reversed(new))
+    newest_id = next(new.__reversed__())
     if old.get(newest_id) != new[newest_id]:
         return True
-    return next(reversed(old)) != newest_id
+    return next(old.__reversed__()) != newest_id
 
 
 def _dispatch_bleak_callback(

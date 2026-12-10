@@ -1614,64 +1614,44 @@ async def test_returning_manufacturer_id_is_newest_and_dispatched(raw: bool) -> 
         assert len(discovered) == 3
 
 
+_BASE_MANUFACTURER_DATA = {1: b"\x01", 2: b"\x02", 3: b"\x03", 4: b"\x04"}
+
+
 @pytest.mark.parametrize(
-    ("packet", "expected", "same_object"),
+    ("packet", "expected_ids", "same_object"),
     [
         # Already the newest tail with the same values: unchanged object.
-        ({4: b"\x04"}, [(1, b"\x01"), (2, b"\x02"), (3, b"\x03"), (4, b"\x04")], True),
-        (
-            {3: b"\x03", 4: b"\x04"},
-            [(1, b"\x01"), (2, b"\x02"), (3, b"\x03"), (4, b"\x04")],
-            True,
-        ),
+        ({4: b"\x04"}, [1, 2, 3, 4], True),
+        ({3: b"\x03", 4: b"\x04"}, [1, 2, 3, 4], True),
+        (_BASE_MANUFACTURER_DATA, [1, 2, 3, 4], True),
         # No manufacturer data: unchanged object.
-        ({}, [(1, b"\x01"), (2, b"\x02"), (3, b"\x03"), (4, b"\x04")], True),
+        ({}, [1, 2, 3, 4], True),
         # A merged reading that is not last moves to the end.
-        ({1: b"\x01"}, [(2, b"\x02"), (3, b"\x03"), (4, b"\x04"), (1, b"\x01")], False),
+        ({1: b"\x01"}, [2, 3, 4, 1], False),
         # A changed value moves to the end too.
-        ({2: b"\x22"}, [(1, b"\x01"), (3, b"\x03"), (4, b"\x04"), (2, b"\x22")], False),
+        ({2: b"\x22"}, [1, 3, 4, 2], False),
         # Multi-ID packets keep packet order at the tail.
-        (
-            {4: b"\x04", 3: b"\x03"},
-            [(1, b"\x01"), (2, b"\x02"), (4, b"\x04"), (3, b"\x03")],
-            False,
-        ),
-        (
-            {2: b"\x02", 5: b"\x05"},
-            [(1, b"\x01"), (3, b"\x03"), (4, b"\x04"), (2, b"\x02"), (5, b"\x05")],
-            False,
-        ),
+        ({4: b"\x04", 3: b"\x03"}, [1, 2, 4, 3], False),
+        ({2: b"\x02", 5: b"\x05"}, [1, 3, 4, 2, 5], False),
+        ({4: b"\x04", 3: b"\x03", 2: b"\x02", 1: b"\x01"}, [4, 3, 2, 1], False),
         # More IDs than merged: a plain merge, packet order last.
-        (
-            {5: b"\x05", 6: b"\x06", 7: b"\x07", 8: b"\x08", 9: b"\x09"},
-            [
-                (1, b"\x01"),
-                (2, b"\x02"),
-                (3, b"\x03"),
-                (4, b"\x04"),
-                (5, b"\x05"),
-                (6, b"\x06"),
-                (7, b"\x07"),
-                (8, b"\x08"),
-                (9, b"\x09"),
-            ],
-            False,
-        ),
+        ({i: bytes([i]) for i in range(5, 10)}, list(range(1, 10)), False),
     ],
 )
 @pytest.mark.usefixtures("enable_bluetooth")
 @pytest.mark.asyncio
 async def test_merge_manufacturer_data_newest_last(
     packet: dict[int, bytes],
-    expected: list[tuple[int, bytes]],
+    expected_ids: list[int],
     same_object: bool,
 ) -> None:
     """Test the merged manufacturer data keeps the newest packet's company IDs last."""
     with _registered_scanner() as scanner:
-        _inject(scanner, {1: b"\x01", 2: b"\x02", 3: b"\x03", 4: b"\x04"})
+        _inject(scanner, _BASE_MANUFACTURER_DATA)
         merged = _merged(scanner)
         _inject(scanner, packet)
-        assert list(_merged(scanner).items()) == expected
+        assert list(_merged(scanner)) == expected_ids
+        assert _merged(scanner) == {**_BASE_MANUFACTURER_DATA, **packet}
         assert (_merged(scanner) is merged) is same_object
 
 
