@@ -176,21 +176,17 @@ def create_bleak_scanner(
     if detection_callback:
         scanner_kwargs["detection_callback"] = detection_callback
     if IS_LINUX:
-        # Only Linux supports multiple adapters
-        bluez_args: BlueZScannerArgs = {}
         # bleak's passive scanner needs at least one or_pattern matcher
-        # or it won't start. AUTO has been resolved to PASSIVE above on
-        # Linux (the scheduler restarts with scan_mode_override=ACTIVE
-        # to flip to active on demand, which lands here as ACTIVE and
-        # skips this branch).
-        if scanning_mode is BluetoothScanningMode.PASSIVE:
-            bluez_args = dict(PASSIVE_SCANNER_ARGS)
+        # or it won't start. Active scanners get them too: an AUTO
+        # scanner rebuilt during an active window is flipped back to
+        # passive in place when the window ends.
+        bluez_args: BlueZScannerArgs = dict(PASSIVE_SCANNER_ARGS)
         if adapter:
+            # Only Linux supports multiple adapters
             # bleak 3.0 deprecated the top-level ``adapter`` kwarg in favor of
             # the ``bluez`` kwarg; this form is supported across bleak 1.x-3.x.
             bluez_args["adapter"] = adapter
-        if bluez_args:
-            scanner_kwargs["bluez"] = bluez_args
+        scanner_kwargs["bluez"] = bluez_args
     elif IS_MACOS:
         # We want mac address on macOS
         scanner_kwargs["cb"] = {"use_bdaddr": True}
