@@ -3247,7 +3247,7 @@ async def test_reset_reports_adapter_moved(
 ) -> None:
     """Test a reset tells the manager when the adapter moved to a new name."""
     original_manager = get_manager()
-    # A subclass instance so the hook can be patched, also under Cython.
+    # This module's manager fixture can't be patched under Cython; a subclass can.
     manager = PatchableBluetoothManager(FakeBluetoothAdapters(), BleakSlotManager())
     set_manager(manager)
     try:
@@ -3256,7 +3256,10 @@ async def test_reset_reports_adapter_moved(
             patch.object(
                 manager, "async_adapter_moved", wraps=manager.async_adapter_moved
             ) as mock_adapter_moved,
-            patch("habluetooth.util.recover_adapter_with_result", return_value=result),
+            patch(
+                "habluetooth.scanner_bleak.async_reset_adapter",
+                AsyncMock(return_value=result),
+            ),
         ):
             await scanner._async_reset_adapter(False)
     finally:
