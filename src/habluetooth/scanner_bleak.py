@@ -693,7 +693,7 @@ class HaScanner(BaseHaScanner):
         _LOGGER.debug("%s: adapter reset result: %s", self.name, result)
         # Checked even when the reset failed: the adapter can be up under a
         # new name while the reset itself reports failure.
-        if (new_adapter := result.hci_name) is not None and new_adapter != self.adapter:
+        if (new_adapter := result.hci_name) and new_adapter != self.adapter:
             _LOGGER.info("%s: adapter has moved to %s", self.name, new_adapter)
             self._manager.async_adapter_moved(self, new_adapter)
 
