@@ -16,9 +16,6 @@ cdef dict _trim_manufacturer_data(dict data)
 
 cdef bint _same_order(dict prev, dict new)
 
-@cython.locals(remaining=Py_ssize_t)
-cdef bint _holds_last_ids(dict prev, dict new)
-
 @cython.locals(new_len=Py_ssize_t, prev_len=Py_ssize_t)
 cdef bint _is_newest_tail(dict prev, dict new)
 

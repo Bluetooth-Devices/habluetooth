@@ -90,21 +90,6 @@ def _is_newest_tail(prev: _ManufacturerData, new: _ManufacturerData) -> bool:
     return True
 
 
-def _holds_last_ids(prev: _ManufacturerData, new: _ManufacturerData) -> bool:
-    """Return whether ``prev`` holds exactly the last company IDs of ``new``."""
-    if len(prev) != MAX_MERGED_MANUFACTURER_IDS:
-        return False
-    remaining = MAX_MERGED_MANUFACTURER_IDS
-    prev_ids = prev.__reversed__()
-    for id_ in new.__reversed__():  # pragma: no branch
-        if next(prev_ids) != id_ or prev[id_] != new[id_]:
-            return False
-        remaining -= 1
-        if not remaining:
-            return True
-    return False  # pragma: no cover
-
-
 def _merge_manufacturer_data(
     prev: _ManufacturerData, new: _ManufacturerData
 ) -> _ManufacturerData:
@@ -121,11 +106,6 @@ def _merge_manufacturer_data(
     Returns ``prev`` itself when the packet already is its newest tail, so an
     unchanged device keeps the same object.
     """
-    if len(new) > MAX_MERGED_MANUFACTURER_IDS:
-        # The packet alone fills the cap: only its last company IDs are kept.
-        if _holds_last_ids(prev, new):
-            return prev
-        return _trim_manufacturer_data(new)
     if _is_newest_tail(prev, new):
         return prev
     merged = prev.copy()
