@@ -513,14 +513,16 @@ class BaseHaScanner:
         for address, (device, saved_adv) in saved.items():
             adv = saved_adv
             raw = raw_history.get(address)
-            if len(adv.manufacturer_data) > MAX_MERGED_MANUFACTURER_IDS:
-                # History saved before the cap: keep the last company IDs, and
-                # parse the next packet even if its raw bytes repeat, since
-                # its company ID may be one that was dropped.
-                adv = adv._replace(
-                    manufacturer_data=_trim_manufacturer_data(adv.manufacturer_data)
-                )
+            if (manufacturer_ids := len(adv.manufacturer_data)) > 1:
+                # History saved by an older release is in first-seen order,
+                # not newest last, so parse the next packet even if its raw
+                # bytes repeat: the merge then moves its company IDs last.
                 raw = None
+                if manufacturer_ids > MAX_MERGED_MANUFACTURER_IDS:
+                    # Saved before the cap: keep the last company IDs.
+                    adv = adv._replace(
+                        manufacturer_data=_trim_manufacturer_data(adv.manufacturer_data)
+                    )
             previous_service_info[address] = BluetoothServiceInfoBleak(
                 device.name or address,
                 address,
