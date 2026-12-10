@@ -72,6 +72,7 @@ if TYPE_CHECKING:
     from bleak.backends.scanner import AdvertisementData, AdvertisementDataCallback
 
     from .base_scanner import BaseHaScanner
+    from .scanner_bleak import HaScanner
     from .wrappers import HaBleakClientWrapper
 
 
@@ -393,6 +394,13 @@ class BluetoothManager:
         Called when a scanner starts.
 
         Subclasses can override this to perform custom actions when a scanner starts.
+        """
+
+    def async_adapter_moved(self, scanner: HaScanner, new_adapter: str) -> None:
+        """
+        Called when a reset finds a scanner's adapter under a new name.
+
+        Subclasses should replace the scanner with one for new_adapter.
         """
 
     def async_scanner_count(self, connectable: bool = True) -> int:
