@@ -53,37 +53,39 @@ def _merge_manufacturer_data(
     prev: _ManufacturerData, new: _ManufacturerData
 ) -> _ManufacturerData:
     """
-    Merge the manufacturer data of a packet into the merged data, newest last.
+    Merge like BlueZ does, but move the packet's company IDs to the end.
 
-    The keys and values merge like BlueZ does, but the company IDs of the
-    packet move to the end, so the last key is always the newest packet's.
-    Some devices put their reading in the company ID, so a reading that
-    comes back is already in the merged data; only the order shows that it
-    is the current one. Returns ``prev`` itself when the packet already is
-    its newest tail, so an unchanged device keeps the same object.
+    Some devices put their reading in the company ID, so a reading that comes
+    back is already merged and only the order shows it is the newest one. The
+    manager relies on this order (see ``_newest_manufacturer_data_changed``).
+    Service data is not reordered: no device puts its reading in the UUID.
+
+    Returns ``prev`` itself when the packet already is its newest tail, so an
+    unchanged device keeps the same object.
     """
-    if len(new) == 1:
-        # The common case: one company ID per packet.
-        for id_, value in new.items():  # pragma: no branch
-            if (old_value := prev.get(id_)) is None:
-                merged = prev.copy()
-            elif old_value == value and (len(prev) == 1 or next(reversed(prev)) == id_):
+    if len(new) <= len(prev):
+        for id_, value in new.items():
+            if prev.get(id_) != value:
+                break
+        else:
+            # Every entry is merged already; reuse prev if they are its tail.
+            if len(prev) == 1:
                 return prev
+            prev_ids = reversed(prev)
+            if len(new) == 1:
+                # id_ is the packet's only company ID.
+                if next(prev_ids) == id_:
+                    return prev
             else:
-                merged = prev.copy()
-                del merged[id_]
-            merged[id_] = value
-            return merged
-    prev_len = len(prev)
-    new_len = len(new)
-    if new_len <= prev_len and (
-        list(prev.items())[prev_len - new_len :] == list(new.items())
-    ):
-        return prev
+                for id_ in reversed(new):
+                    if next(prev_ids) != id_:
+                        break
+                else:
+                    return prev
     merged = prev.copy()
-    for id_ in new:
+    for id_, value in new.items():
         merged.pop(id_, None)
-    merged.update(new)
+        merged[id_] = value
     return merged
 
 

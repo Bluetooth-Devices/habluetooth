@@ -1324,21 +1324,7 @@ async def _bench_manufacturer_packets(
     _service_data: dict[str, bytes] = {}
     _details = {"scanner_specific_data": "test"}
     _now = monotonic_time_coarse()
-    # Prime the merged data so the benchmark measures the steady state.
-    for packet in packets:
-        scanner._async_on_advertisement(
-            _address,
-            -60,
-            "dev",
-            _service_uuids,
-            _service_data,
-            packet,
-            None,
-            _details,
-            _now,
-        )
 
-    @benchmark
     def run():
         for packet in packets:
             scanner._async_on_advertisement(
@@ -1352,6 +1338,9 @@ async def _bench_manufacturer_packets(
                 _details,
                 _now,
             )
+
+    run()  # Prime the merged data so the benchmark measures the steady state.
+    benchmark(run)
 
     cancel()
     unsetup()

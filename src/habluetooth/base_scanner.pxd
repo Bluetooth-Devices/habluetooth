@@ -11,7 +11,7 @@ cdef object AdvertisementData
 cdef object BLEDevice
 cdef bint TYPE_CHECKING
 
-@cython.locals(new_len=Py_ssize_t, prev_len=Py_ssize_t, merged=dict, old_value=object)
+@cython.locals(merged=dict)
 cdef dict _merge_manufacturer_data(dict prev, dict new)
 
 cdef class BaseHaScanner:

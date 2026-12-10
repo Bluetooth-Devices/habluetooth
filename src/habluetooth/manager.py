@@ -119,9 +119,24 @@ _ManufacturerData = dict[int, bytes]
 _LOGGER = logging.getLogger(__name__)
 
 
-def _newest_manufacturer_id(manufacturer_data: _ManufacturerData) -> int | None:
-    """Return the company ID of the newest packet, which scanners keep last."""
-    return next(reversed(manufacturer_data), None)
+def _newest_manufacturer_data_changed(
+    new: _ManufacturerData, old: _ManufacturerData
+) -> bool:
+    """
+    Return whether the newest entry differs; scanners keep it last.
+
+    A cheap check before the full dict compare: a reading that comes back in
+    the company ID has equal contents but a new last key. With one key or none
+    the full compare is already cheap. The bleak/D-Bus path keeps BlueZ's
+    first-seen order, which is stable, so its last key only changes when a
+    new key arrives.
+    """
+    if len(new) < 2:
+        return False
+    newest_id = next(reversed(new))
+    if old.get(newest_id) != new[newest_id]:
+        return True
+    return next(reversed(old)) != newest_id
 
 
 def _dispatch_bleak_callback(
@@ -1563,13 +1578,12 @@ class BluetoothManager:
                     service_info.manufacturer_data
                     is not old_service_info.manufacturer_data
                     and (
-                        service_info.manufacturer_data
+                        _newest_manufacturer_data_changed(
+                            service_info.manufacturer_data,
+                            old_service_info.manufacturer_data,
+                        )
+                        or service_info.manufacturer_data
                         != old_service_info.manufacturer_data
-                        # Scanners keep the newest company ID last, so the
-                        # same data in a different order is a reading that
-                        # came back (some devices put it in the company ID).
-                        or _newest_manufacturer_id(service_info.manufacturer_data)
-                        != _newest_manufacturer_id(old_service_info.manufacturer_data)
                     )
                 )
                 or (
