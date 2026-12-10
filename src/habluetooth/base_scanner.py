@@ -50,6 +50,13 @@ _str = str
 _ManufacturerData = dict[int, bytes]
 
 
+def _trim_manufacturer_data(data: _ManufacturerData) -> _ManufacturerData:
+    """Keep only the last ``MAX_MERGED_MANUFACTURER_IDS`` entries."""
+    if len(data) <= MAX_MERGED_MANUFACTURER_IDS:
+        return data
+    return dict(list(data.items())[-MAX_MERGED_MANUFACTURER_IDS:])
+
+
 def _same_order(prev: _ManufacturerData, new: _ManufacturerData) -> bool:
     """Return whether ``prev`` and ``new``, with the same keys, order them alike."""
     prev_ids = iter(prev)
@@ -91,7 +98,7 @@ def _merge_manufacturer_data(
 
     Some devices put their reading in the company ID, so a reading that comes
     back is already merged and only the order shows it is the newest one. The
-    manager relies on this order (see ``_newest_manufacturer_data_changed``).
+    manager relies on this order (see ``_manufacturer_data_changed``).
     Those devices also add a company ID per reading, so only the
     ``MAX_MERGED_MANUFACTURER_IDS`` most recently seen are kept. Service data
     is not reordered: no device puts its reading in the UUID.
@@ -505,7 +512,8 @@ class BaseHaScanner:
                 device.name or address,
                 address,
                 adv.rssi,
-                adv.manufacturer_data,
+                # History saved before the cap can hold every ID ever seen.
+                _trim_manufacturer_data(adv.manufacturer_data),
                 adv.service_data,
                 adv.service_uuids,
                 self.source,

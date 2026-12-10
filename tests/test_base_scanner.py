@@ -1694,3 +1694,61 @@ async def test_merged_manufacturer_data_drops_least_recently_seen() -> None:
         assert list(merged)[:-1] == list(
             range(10 + 1, MAX_MERGED_MANUFACTURER_IDS + 10)
         )
+
+
+@pytest.mark.parametrize("raw", [True, False])
+@pytest.mark.usefixtures("enable_bluetooth")
+@pytest.mark.asyncio
+async def test_returning_reading_behind_constant_id_dispatched(raw: bool) -> None:
+    """A reading that comes back before an unchanged last ID still reaches callbacks."""
+    manager = get_manager()
+    discovered: list[Any] = []
+    with (
+        _registered_scanner() as scanner,
+        patch.object(manager, "_subclass_discover_info", discovered.append),
+    ):
+        _inject(scanner, {0x0A: b"\x01", 0xFF: b"\x00"}, raw=raw)
+        _inject(scanner, {0x0B: b"\x01", 0xFF: b"\x00"}, raw=raw)
+        _inject(scanner, {0x0A: b"\x01", 0xFF: b"\x00"}, raw=raw)
+        assert list(_merged(scanner)) == [0x0B, 0x0A, 0xFF]
+        assert len(discovered) == 3
+
+
+@pytest.mark.usefixtures("enable_bluetooth")
+@pytest.mark.asyncio
+async def test_restored_manufacturer_data_keeps_newest_ids() -> None:
+    """History saved before the cap is trimmed to the last company IDs on restore."""
+    history = DiscoveredDeviceAdvertisementData(
+        connectable=False,
+        expire_seconds=FALLBACK_MAXIMUM_STALE_ADVERTISEMENT_SECONDS,
+        discovered_device_advertisement_datas={
+            _ROTATING_ADDRESS: (
+                _ROTATING_DEVICE,
+                generate_advertisement_data(
+                    manufacturer_data=dict.fromkeys(range(40), b"\x01")
+                ),
+            )
+        },
+        discovered_device_timestamps={_ROTATING_ADDRESS: monotonic_time_coarse()},
+    )
+    with _registered_scanner() as scanner:
+        scanner.restore_discovered_devices(history)
+        assert list(_merged(scanner)) == list(
+            range(40 - MAX_MERGED_MANUFACTURER_IDS, 40)
+        )
+
+
+@pytest.mark.usefixtures("enable_bluetooth")
+@pytest.mark.asyncio
+async def test_same_manufacturer_data_from_new_owner_not_dispatched() -> None:
+    """The same entries in the same order from a stronger scanner are not dispatched."""
+    manager = get_manager()
+    discovered: list[Any] = []
+    with (
+        _registered_scanner("weak") as weak,
+        _registered_scanner("strong") as strong,
+        patch.object(manager, "_subclass_discover_info", discovered.append),
+    ):
+        _inject(weak, {0x0A: b"\x01", 0xFF: b"\x00"}, rssi=-90)
+        _inject(strong, {0x0A: b"\x01", 0xFF: b"\x00"}, rssi=-40)
+        assert len(discovered) == 1

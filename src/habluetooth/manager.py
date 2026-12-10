@@ -119,21 +119,28 @@ _ManufacturerData = dict[int, bytes]
 _LOGGER = logging.getLogger(__name__)
 
 
-def _newest_manufacturer_data_changed(
-    new: _ManufacturerData, old: _ManufacturerData
-) -> bool:
+def _manufacturer_data_changed(new: _ManufacturerData, old: _ManufacturerData) -> bool:
     """
-    Return whether the newest entry differs; scanners keep it last.
+    Return whether the entries or their order differ; scanners keep the newest last.
 
-    Checked before the full compare, which misses a reordered dict and walks
-    every entry before reaching the newest one.
+    The newest entry is checked first: a full compare walks every entry before
+    reaching it, and misses a reordered dict.
     """
     if len(new) < 2:
-        return False
+        return new != old
     newest_id = next(new.__reversed__())
     if old.get(newest_id) != new[newest_id]:
         return True
-    return next(old.__reversed__()) != newest_id
+    old_ids = old.__reversed__()
+    if next(old_ids) != newest_id or new != old:
+        return True
+    # Same entries and newest ID: an earlier ID may still have moved.
+    new_ids = new.__reversed__()
+    next(new_ids)
+    for id_ in new_ids:  # noqa: SIM110
+        if next(old_ids) != id_:
+            return True
+    return False
 
 
 def _dispatch_bleak_callback(
@@ -1574,13 +1581,9 @@ class BluetoothManager:
                 (
                     service_info.manufacturer_data
                     is not old_service_info.manufacturer_data
-                    and (
-                        _newest_manufacturer_data_changed(
-                            service_info.manufacturer_data,
-                            old_service_info.manufacturer_data,
-                        )
-                        or service_info.manufacturer_data
-                        != old_service_info.manufacturer_data
+                    and _manufacturer_data_changed(
+                        service_info.manufacturer_data,
+                        old_service_info.manufacturer_data,
                     )
                 )
                 or (
