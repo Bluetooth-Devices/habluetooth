@@ -394,6 +394,15 @@ class BluetoothManager:
         Subclasses can override this to perform custom actions when a scanner starts.
         """
 
+    def async_adapter_moved(self, scanner: BaseHaScanner, new_adapter: str) -> None:
+        """
+        Called when a reset finds a scanner's adapter under a new name.
+
+        The kernel can bring a reset adapter back under a new name (e.g. hci0
+        becomes hci1). The scanner keeps the old name, so subclasses should
+        replace it with one created for new_adapter.
+        """
+
     def async_scanner_count(self, connectable: bool = True) -> int:
         """Return the number of scanners."""
         if connectable:
