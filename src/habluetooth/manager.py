@@ -119,14 +119,18 @@ _ManufacturerData = dict[int, bytes]
 _LOGGER = logging.getLogger(__name__)
 
 
-def _manufacturer_data_changed(new: _ManufacturerData, old: _ManufacturerData) -> bool:
+def _manufacturer_data_changed(
+    new: _ManufacturerData, old: _ManufacturerData, same_source: bool
+) -> bool:
     """
     Return whether the entries or their order differ; scanners keep the newest last.
 
-    The newest entry is checked first: a full compare walks every entry before
-    reaching it, and misses a reordered dict.
+    Order only counts from the same scanner: another scanner's order reflects
+    the packets it caught, not a newer reading. The newest entry is checked
+    first: a full compare walks every entry before reaching it, and misses a
+    reordered dict.
     """
-    if len(new) < 2:
+    if not same_source or len(new) < 2:
         return new != old
     newest_id = next(new.__reversed__())
     if old.get(newest_id) != new[newest_id]:
@@ -1584,6 +1588,7 @@ class BluetoothManager:
                     and _manufacturer_data_changed(
                         service_info.manufacturer_data,
                         old_service_info.manufacturer_data,
+                        service_info.source == old_service_info.source,
                     )
                 )
                 or (

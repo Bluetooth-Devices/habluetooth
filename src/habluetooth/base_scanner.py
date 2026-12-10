@@ -507,13 +507,25 @@ class BaseHaScanner:
     ) -> None:
         """Restore discovered devices from a previous run."""
         discovered_device_timestamps = history.discovered_device_timestamps
-        self._previous_service_info = {
-            address: BluetoothServiceInfoBleak(
+        raw_history = history.discovered_device_raw
+        saved = history.discovered_device_advertisement_datas
+        previous_service_info: dict[str, BluetoothServiceInfoBleak] = {}
+        for address, (device, saved_adv) in saved.items():
+            adv = saved_adv
+            raw = raw_history.get(address)
+            if len(adv.manufacturer_data) > MAX_MERGED_MANUFACTURER_IDS:
+                # History saved before the cap: keep the last company IDs, and
+                # parse the next packet even if its raw bytes repeat, since
+                # its company ID may be one that was dropped.
+                adv = adv._replace(
+                    manufacturer_data=_trim_manufacturer_data(adv.manufacturer_data)
+                )
+                raw = None
+            previous_service_info[address] = BluetoothServiceInfoBleak(
                 device.name or address,
                 address,
                 adv.rssi,
-                # History saved before the cap can hold every ID ever seen.
-                _trim_manufacturer_data(adv.manufacturer_data),
+                adv.manufacturer_data,
                 adv.service_data,
                 adv.service_uuids,
                 self.source,
@@ -522,13 +534,9 @@ class BaseHaScanner:
                 self.connectable,
                 discovered_device_timestamps[address],
                 adv.tx_power,
-                history.discovered_device_raw.get(address),
+                raw,
             )
-            for address, (
-                device,
-                adv,
-            ) in history.discovered_device_advertisement_datas.items()
-        }
+        self._previous_service_info = previous_service_info
         # Expire anything that is too old
         self._async_expire_devices()
         # Seed the cross-scanner name cache with each restored entry so that
@@ -707,7 +715,7 @@ class BaseHaScanner:
                 local_name,
                 {**self._details, **details},
             )
-            info.manufacturer_data = manufacturer_data
+            info.manufacturer_data = _trim_manufacturer_data(manufacturer_data)
             info.service_data = service_data
             info.service_uuids = service_uuids
             info.name = local_name or address

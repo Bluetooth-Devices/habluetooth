@@ -1730,12 +1730,30 @@ async def test_restored_manufacturer_data_keeps_newest_ids() -> None:
             )
         },
         discovered_device_timestamps={_ROTATING_ADDRESS: monotonic_time_coarse()},
+        discovered_device_raw={_ROTATING_ADDRESS: b"\x02\x01\x06"},
     )
+    expected = list(range(40 - MAX_MERGED_MANUFACTURER_IDS, 40))
     with _registered_scanner() as scanner:
         scanner.restore_discovered_devices(history)
-        assert list(_merged(scanner)) == list(
-            range(40 - MAX_MERGED_MANUFACTURER_IDS, 40)
-        )
+        assert list(_merged(scanner)) == expected
+        # The next packet is parsed even if its raw bytes repeat.
+        assert scanner._previous_service_info[_ROTATING_ADDRESS].raw is None
+        _, adv = scanner.discovered_devices_and_advertisement_data[_ROTATING_ADDRESS]
+        assert list(adv.manufacturer_data) == expected
+        serialized = scanner.serialize_discovered_devices()
+        _, saved = serialized.discovered_device_advertisement_datas[_ROTATING_ADDRESS]
+        assert list(saved.manufacturer_data) == expected
+
+
+@pytest.mark.usefixtures("enable_bluetooth")
+@pytest.mark.asyncio
+async def test_oversized_first_packet_keeps_last_ids() -> None:
+    """A first packet with more company IDs than the cap keeps only its last ones."""
+    packet = dict.fromkeys(range(MAX_MERGED_MANUFACTURER_IDS + 4), b"\x01")
+    with _registered_scanner() as scanner:
+        _inject(scanner, packet)
+        _inject(scanner, packet)
+        assert list(_merged(scanner)) == list(packet)[-MAX_MERGED_MANUFACTURER_IDS:]
 
 
 @pytest.mark.usefixtures("enable_bluetooth")
@@ -1752,3 +1770,23 @@ async def test_same_manufacturer_data_from_new_owner_not_dispatched() -> None:
         _inject(weak, {0x0A: b"\x01", 0xFF: b"\x00"}, rssi=-90)
         _inject(strong, {0x0A: b"\x01", 0xFF: b"\x00"}, rssi=-40)
         assert len(discovered) == 1
+
+
+@pytest.mark.usefixtures("enable_bluetooth")
+@pytest.mark.asyncio
+async def test_new_owner_with_other_order_not_dispatched() -> None:
+    """Another scanner's order for the same entries is not a newer reading."""
+    manager = get_manager()
+    discovered: list[Any] = []
+    with (
+        _registered_scanner("weak") as weak,
+        _registered_scanner("strong") as strong,
+        patch.object(manager, "_subclass_discover_info", discovered.append),
+    ):
+        _inject(weak, {0x0A: b"\x01"}, rssi=-90)
+        _inject(weak, {0x0B: b"\x01"}, rssi=-90)
+        _inject(weak, {0x0A: b"\x01"}, rssi=-90)
+        assert len(discovered) == 3
+        # The stronger scanner caught the same readings in another order.
+        _inject(strong, {0x0A: b"\x01", 0x0B: b"\x01"}, rssi=-40)
+        assert len(discovered) == 3
