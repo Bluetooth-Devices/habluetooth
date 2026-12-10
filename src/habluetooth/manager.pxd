@@ -31,6 +31,8 @@ cdef unsigned char APPLE_FINDMY_START_BYTE
 
 cdef object APPLE_MFR_ID
 
+cdef object _newest_manufacturer_id(dict manufacturer_data)
+
 @cython.locals(uuids=set)
 cdef _dispatch_bleak_callback(
     BleakCallback bleak_callback,

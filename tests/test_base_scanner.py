@@ -1528,3 +1528,185 @@ async def test_set_mode_noop_when_unchanged() -> None:
         # Repeating same value is a no-op.
         scanner.set_current_mode(BluetoothScanningMode.PASSIVE)
         assert notify.call_count == 2
+
+
+_ROTATING_ADDRESS = "44:44:33:11:23:45"
+
+
+def _manufacturer_raw(manufacturer_data: dict[int, bytes]) -> bytes:
+    """Build raw advertisement bytes holding the given manufacturer data."""
+    raw = b"\x02\x01\x06"
+    for company_id, value in manufacturer_data.items():
+        raw += bytes((len(value) + 3, 0xFF)) + company_id.to_bytes(2, "little") + value
+    return raw
+
+
+def _inject_manufacturer_data(
+    scanner: BaseHaScanner,
+    manufacturer_data: dict[int, bytes],
+    *,
+    raw: bool,
+    rssi: int = -60,
+) -> None:
+    """Send one packet with the given manufacturer data through the scanner."""
+    if raw:
+        scanner._async_on_raw_advertisement(
+            _ROTATING_ADDRESS,
+            rssi,
+            _manufacturer_raw(manufacturer_data),
+            {},
+            monotonic_time_coarse(),
+        )
+        return
+    scanner._async_on_advertisement(
+        _ROTATING_ADDRESS,
+        rssi,
+        "TP357",
+        [],
+        {},
+        manufacturer_data,
+        None,
+        {},
+        monotonic_time_coarse(),
+    )
+
+
+def _merged_manufacturer_data(scanner: BaseHaScanner) -> dict[int, bytes]:
+    """Return the scanner's merged manufacturer data for the rotating device."""
+    return scanner._previous_service_info[_ROTATING_ADDRESS].manufacturer_data
+
+
+@pytest.mark.parametrize("raw", [True, False])
+@pytest.mark.usefixtures("enable_bluetooth")
+@pytest.mark.asyncio
+async def test_returning_manufacturer_id_is_newest_and_dispatched(raw: bool) -> None:
+    """
+    A reading that comes back in the company ID moves to the end and reaches callbacks.
+
+    Some devices (ThermoPro, Inkbird, SensorPush) put the reading in the company
+    ID, so the merged data already holds a reading that comes back. The merge
+    keeps every key and value, but the newest packet's company ID goes last.
+    """
+    manager = get_manager()
+    discovered: list[Any] = []
+    connector = HaBluetoothConnector(
+        MockBleakClient, "mock_bleak_client", lambda: False
+    )
+    scanner = BaseHaRemoteScanner("esp32", "esp32", connector, False)
+    unsetup = scanner.async_setup()
+    cancel = manager.async_register_scanner(scanner)
+    with patch.object(manager, "_subclass_discover_info", discovered.append):
+        _inject_manufacturer_data(scanner, {0x01C2: b"\x00\x25\x22"}, raw=raw)
+        _inject_manufacturer_data(scanner, {0x02C2: b"\x00\x25\x22"}, raw=raw)
+        assert list(_merged_manufacturer_data(scanner)) == [0x01C2, 0x02C2]
+        _inject_manufacturer_data(scanner, {0x01C2: b"\x00\x25\x22"}, raw=raw)
+        merged = _merged_manufacturer_data(scanner)
+        assert list(merged) == [0x02C2, 0x01C2]
+        assert merged == {0x01C2: b"\x00\x25\x22", 0x02C2: b"\x00\x25\x22"}
+        assert len(discovered) == 3
+        assert list(discovered[-1].manufacturer_data)[-1] == 0x01C2
+
+        # The same reading again changes nothing and is not dispatched.
+        _inject_manufacturer_data(scanner, {0x01C2: b"\x00\x25\x22"}, raw=raw)
+        assert _merged_manufacturer_data(scanner) is merged
+        assert len(discovered) == 3
+
+    cancel()
+    unsetup()
+
+
+@pytest.mark.usefixtures("enable_bluetooth")
+@pytest.mark.asyncio
+async def test_merge_manufacturer_data_newest_last() -> None:
+    """Test the merged manufacturer data keeps the newest packet's company IDs last."""
+    manager = get_manager()
+    connector = HaBluetoothConnector(
+        MockBleakClient, "mock_bleak_client", lambda: False
+    )
+    scanner = BaseHaRemoteScanner("esp32", "esp32", connector, False)
+    unsetup = scanner.async_setup()
+    cancel = manager.async_register_scanner(scanner)
+
+    _inject_manufacturer_data(scanner, {1: b"\x01", 2: b"\x02", 3: b"\x03"}, raw=False)
+    assert list(_merged_manufacturer_data(scanner)) == [1, 2, 3]
+
+    # A changed value for an existing company ID moves it to the end.
+    _inject_manufacturer_data(scanner, {1: b"\x11"}, raw=False)
+    assert list(_merged_manufacturer_data(scanner).items()) == [
+        (2, b"\x02"),
+        (3, b"\x03"),
+        (1, b"\x11"),
+    ]
+
+    # A packet without manufacturer data keeps the merged data as it is.
+    merged = _merged_manufacturer_data(scanner)
+    _inject_manufacturer_data(scanner, {}, raw=False)
+    assert _merged_manufacturer_data(scanner) is merged
+
+    # A multi-ID packet moves its IDs to the end in packet order.
+    _inject_manufacturer_data(scanner, {2: b"\x02", 4: b"\x04"}, raw=False)
+    merged = _merged_manufacturer_data(scanner)
+    assert list(merged.items()) == [
+        (3, b"\x03"),
+        (1, b"\x11"),
+        (2, b"\x02"),
+        (4, b"\x04"),
+    ]
+
+    # The same packet again is already the newest tail: same object.
+    _inject_manufacturer_data(scanner, {2: b"\x02", 4: b"\x04"}, raw=False)
+    assert _merged_manufacturer_data(scanner) is merged
+
+    # A multi-ID packet with a changed value is merged and moved to the end.
+    _inject_manufacturer_data(scanner, {3: b"\x33", 1: b"\x11"}, raw=False)
+    assert list(_merged_manufacturer_data(scanner).items()) == [
+        (2, b"\x02"),
+        (4, b"\x04"),
+        (3, b"\x33"),
+        (1, b"\x11"),
+    ]
+
+    # A packet with more IDs than the merged data has is a plain merge.
+    _inject_manufacturer_data(
+        scanner,
+        {5: b"\x05", 6: b"\x06", 7: b"\x07", 8: b"\x08", 9: b"\x09"},
+        raw=False,
+    )
+    assert list(_merged_manufacturer_data(scanner)) == [2, 4, 3, 1, 5, 6, 7, 8, 9]
+
+    cancel()
+    unsetup()
+
+
+@pytest.mark.usefixtures("enable_bluetooth")
+@pytest.mark.asyncio
+async def test_returning_manufacturer_id_from_non_owner_not_dispatched() -> None:
+    """A reading that comes back through a weaker, non-owner scanner is dropped."""
+    manager = get_manager()
+    discovered: list[Any] = []
+    connector = HaBluetoothConnector(
+        MockBleakClient, "mock_bleak_client", lambda: False
+    )
+    owner = BaseHaRemoteScanner("owner", "owner", connector, False)
+    other = BaseHaRemoteScanner("other", "other", connector, False)
+    unsetups = [owner.async_setup(), other.async_setup()]
+    cancels = [
+        manager.async_register_scanner(owner),
+        manager.async_register_scanner(other),
+    ]
+    with patch.object(manager, "_subclass_discover_info", discovered.append):
+        _inject_manufacturer_data(owner, {0x01C2: b"\x01"}, raw=True, rssi=-50)
+        _inject_manufacturer_data(other, {0x01C2: b"\x01"}, raw=True, rssi=-90)
+        _inject_manufacturer_data(owner, {0x02C2: b"\x01"}, raw=True, rssi=-50)
+        assert len(discovered) == 2
+        # The weaker scanner catches up, then repeats the older reading late.
+        # Its reorder must not reach callbacks.
+        _inject_manufacturer_data(other, {0x02C2: b"\x01"}, raw=True, rssi=-90)
+        _inject_manufacturer_data(other, {0x01C2: b"\x01"}, raw=True, rssi=-90)
+        assert len(discovered) == 2
+        assert list(discovered[-1].manufacturer_data)[-1] == 0x02C2
+
+    for cancel in cancels:
+        cancel()
+    for unsetup in unsetups:
+        unsetup()

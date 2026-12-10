@@ -114,8 +114,14 @@ _EventItem = tuple[Any, bytes]
 # The values that made an event-driven advertisement new, keyed by service UUID
 # (a string) or manufacturer id (an integer). An alias for the same reason.
 _EventItems = dict[Any, bytes]
+_ManufacturerData = dict[int, bytes]
 
 _LOGGER = logging.getLogger(__name__)
+
+
+def _newest_manufacturer_id(manufacturer_data: _ManufacturerData) -> int | None:
+    """Return the company ID of the newest packet, which scanners keep last."""
+    return next(reversed(manufacturer_data), None)
 
 
 def _dispatch_bleak_callback(
@@ -1556,8 +1562,15 @@ class BluetoothManager:
                 (
                     service_info.manufacturer_data
                     is not old_service_info.manufacturer_data
-                    and service_info.manufacturer_data
-                    != old_service_info.manufacturer_data
+                    and (
+                        service_info.manufacturer_data
+                        != old_service_info.manufacturer_data
+                        # Scanners keep the newest company ID last, so the
+                        # same data in a different order is a reading that
+                        # came back (some devices put it in the company ID).
+                        or _newest_manufacturer_id(service_info.manufacturer_data)
+                        != _newest_manufacturer_id(old_service_info.manufacturer_data)
+                    )
                 )
                 or (
                     service_info.service_data is not old_service_info.service_data

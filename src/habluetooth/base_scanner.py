@@ -46,6 +46,45 @@ _bytes = bytes
 _float = float
 _int = int
 _str = str
+_ManufacturerData = dict[int, bytes]
+
+
+def _merge_manufacturer_data(
+    prev: _ManufacturerData, new: _ManufacturerData
+) -> _ManufacturerData:
+    """
+    Merge the manufacturer data of a packet into the merged data, newest last.
+
+    The keys and values merge like BlueZ does, but the company IDs of the
+    packet move to the end, so the last key is always the newest packet's.
+    Some devices put their reading in the company ID, so a reading that
+    comes back is already in the merged data; only the order shows that it
+    is the current one. Returns ``prev`` itself when the packet already is
+    its newest tail, so an unchanged device keeps the same object.
+    """
+    if len(new) == 1:
+        # The common case: one company ID per packet.
+        for id_, value in new.items():  # pragma: no branch
+            if (old_value := prev.get(id_)) is None:
+                merged = prev.copy()
+            elif old_value == value and (len(prev) == 1 or next(reversed(prev)) == id_):
+                return prev
+            else:
+                merged = prev.copy()
+                del merged[id_]
+            merged[id_] = value
+            return merged
+    prev_len = len(prev)
+    new_len = len(new)
+    if new_len <= prev_len and (
+        list(prev.items())[prev_len - new_len :] == list(new.items())
+    ):
+        return prev
+    merged = prev.copy()
+    for id_ in new:
+        merged.pop(id_, None)
+    merged.update(new)
+    return merged
 
 
 class BaseHaScanner:
@@ -696,17 +735,9 @@ class BaseHaScanner:
                 has_manufacturer_data
                 and manufacturer_data is not prev_info.manufacturer_data
             ):
-                for id_, sub_value in manufacturer_data.items():
-                    if (
-                        super_value := prev_info.manufacturer_data.get(id_)
-                    ) is None or super_value != sub_value:
-                        info.manufacturer_data = {
-                            **prev_info.manufacturer_data,
-                            **manufacturer_data,
-                        }
-                        break
-                else:
-                    info.manufacturer_data = prev_info.manufacturer_data
+                info.manufacturer_data = _merge_manufacturer_data(
+                    prev_info.manufacturer_data, manufacturer_data
+                )
             elif not has_manufacturer_data:
                 info.manufacturer_data = prev_info.manufacturer_data
             else:
