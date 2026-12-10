@@ -1747,13 +1747,33 @@ async def test_restored_manufacturer_data_keeps_newest_ids() -> None:
 
 @pytest.mark.usefixtures("enable_bluetooth")
 @pytest.mark.asyncio
-async def test_oversized_first_packet_keeps_last_ids() -> None:
-    """A first packet with more company IDs than the cap keeps only its last ones."""
+async def test_oversized_packet_keeps_last_ids() -> None:
+    """
+    A packet with more company IDs than the cap keeps only its last ones.
+
+    Repeating it keeps the same dict and is not dispatched again; a change in
+    its last company IDs is.
+    """
     packet = dict.fromkeys(range(MAX_MERGED_MANUFACTURER_IDS + 4), b"\x01")
-    with _registered_scanner() as scanner:
+    last_ids = list(packet)[-MAX_MERGED_MANUFACTURER_IDS:]
+    manager = get_manager()
+    discovered: list[Any] = []
+    with (
+        _registered_scanner() as scanner,
+        patch.object(manager, "_subclass_discover_info", discovered.append),
+    ):
+        # Fewer than the cap merged so far, then an oversized packet.
+        _inject(scanner, {0x0A: b"\x01"})
         _inject(scanner, packet)
+        merged = _merged(scanner)
+        assert list(merged) == last_ids
         _inject(scanner, packet)
-        assert list(_merged(scanner)) == list(packet)[-MAX_MERGED_MANUFACTURER_IDS:]
+        assert _merged(scanner) is merged
+        assert len(discovered) == 2
+        changed = {**packet, last_ids[0]: b"\x02"}
+        _inject(scanner, changed)
+        assert _merged(scanner) == {id_: changed[id_] for id_ in last_ids}
+        assert len(discovered) == 3
 
 
 @pytest.mark.usefixtures("enable_bluetooth")
