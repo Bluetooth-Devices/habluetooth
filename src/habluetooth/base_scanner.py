@@ -92,10 +92,9 @@ def _merge_manufacturer_data(
     for id_, value in new.items():
         merged.pop(id_, None)
         merged[id_] = value
-    if (excess := len(merged) - MAX_MERGED_MANUFACTURER_IDS) > 0:
-        # The least recently seen company IDs are first.
-        for id_ in list(merged)[:excess]:
-            del merged[id_]
+    while len(merged) > MAX_MERGED_MANUFACTURER_IDS:
+        # The least recently seen company ID is first.
+        del merged[next(iter(merged))]
     return merged
 
 

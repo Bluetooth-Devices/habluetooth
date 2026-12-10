@@ -14,7 +14,7 @@ cdef Py_ssize_t MAX_MERGED_MANUFACTURER_IDS
 
 cdef bint _is_newest_tail(dict prev, dict new)
 
-@cython.locals(merged=dict, excess=Py_ssize_t)
+@cython.locals(merged=dict)
 cdef dict _merge_manufacturer_data(dict prev, dict new)
 
 cdef class BaseHaScanner:
