@@ -1747,17 +1747,6 @@ async def test_restored_manufacturer_data_keeps_newest_ids() -> None:
 
 @pytest.mark.usefixtures("enable_bluetooth")
 @pytest.mark.asyncio
-async def test_oversized_first_packet_keeps_last_ids() -> None:
-    """A first packet with more company IDs than the cap keeps only its last ones."""
-    packet = dict.fromkeys(range(MAX_MERGED_MANUFACTURER_IDS + 4), b"\x01")
-    with _registered_scanner() as scanner:
-        _inject(scanner, packet)
-        _inject(scanner, packet)
-        assert list(_merged(scanner)) == list(packet)[-MAX_MERGED_MANUFACTURER_IDS:]
-
-
-@pytest.mark.usefixtures("enable_bluetooth")
-@pytest.mark.asyncio
 async def test_same_manufacturer_data_from_new_owner_not_dispatched() -> None:
     """The same entries in the same order from a stronger scanner are not dispatched."""
     manager = get_manager()

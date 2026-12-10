@@ -50,13 +50,6 @@ _str = str
 _ManufacturerData = dict[int, bytes]
 
 
-def _trim_manufacturer_data(data: _ManufacturerData) -> _ManufacturerData:
-    """Keep only the last ``MAX_MERGED_MANUFACTURER_IDS`` entries."""
-    if len(data) <= MAX_MERGED_MANUFACTURER_IDS:
-        return data
-    return dict(list(data.items())[-MAX_MERGED_MANUFACTURER_IDS:])
-
-
 def _same_order(prev: _ManufacturerData, new: _ManufacturerData) -> bool:
     """Return whether ``prev`` and ``new``, with the same keys, order them alike."""
     prev_ids = iter(prev)
@@ -518,7 +511,11 @@ class BaseHaScanner:
                 # parse the next packet even if its raw bytes repeat, since
                 # its company ID may be one that was dropped.
                 adv = adv._replace(
-                    manufacturer_data=_trim_manufacturer_data(adv.manufacturer_data)
+                    manufacturer_data=dict(
+                        list(adv.manufacturer_data.items())[
+                            -MAX_MERGED_MANUFACTURER_IDS:
+                        ]
+                    )
                 )
                 raw = None
             previous_service_info[address] = BluetoothServiceInfoBleak(
@@ -715,7 +712,7 @@ class BaseHaScanner:
                 local_name,
                 {**self._details, **details},
             )
-            info.manufacturer_data = _trim_manufacturer_data(manufacturer_data)
+            info.manufacturer_data = manufacturer_data
             info.service_data = service_data
             info.service_uuids = service_uuids
             info.name = local_name or address

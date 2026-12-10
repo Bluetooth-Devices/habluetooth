@@ -12,8 +12,6 @@ cdef object BLEDevice
 cdef bint TYPE_CHECKING
 cdef Py_ssize_t MAX_MERGED_MANUFACTURER_IDS
 
-cdef dict _trim_manufacturer_data(dict data)
-
 cdef bint _same_order(dict prev, dict new)
 
 @cython.locals(new_len=Py_ssize_t, prev_len=Py_ssize_t)
