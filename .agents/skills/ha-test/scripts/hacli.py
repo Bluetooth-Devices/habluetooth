@@ -9,10 +9,11 @@ Usage (run with the Home Assistant venv's python):
   hacli.py SCRATCH esphome HOST [KEY]        add an ESPHome proxy, KEY if encrypted
   hacli.py SCRATCH delete ENTRY_ID           remove a config entry
   hacli.py SCRATCH states PREFIX             entity states whose id starts with PREFIX
-  hacli.py SCRATCH raw ADDRESS               each scanner's last raw packet for ADDRESS
+  hacli.py SCRATCH raw ADDRESS               each scanner's last raw packet and its age
 
-The server is http://127.0.0.1:8123 unless HA_URL is set. Any failed request
-exits non-zero with Home Assistant's message.
+The server is http://127.0.0.1:8123 unless HA_URL is set. A failed request, a
+flow that does not create an entry, or a lookup that matches nothing exits
+non-zero.
 """
 
 from __future__ import annotations
@@ -119,16 +120,19 @@ async def _flow(
     return result
 
 
-async def scanner_raw(
-    session: aiohttp.ClientSession, headers: dict[str, str], address: str
-) -> list[tuple[str, bytes]]:
+Packet = tuple[str, bytes, float]  # scanner source, raw bytes, age in seconds
+
+
+async def scanner_packets(
+    session: aiohttp.ClientSession, headers: dict[str, str]
+) -> dict[str, list[Packet]]:
     """
-    Return each scanner's last raw packet for ``address``, from diagnostics.
+    Return each scanner's last raw packet and its age, by address, from diagnostics.
 
     Raises ``HaError`` when there is no Bluetooth entry or diagnostics have no
-    raw packets at all, so an empty result means no scanner heard the device.
+    raw packets at all, so a missing address means no scanner heard the device.
+    One diagnostics request covers every device.
     """
-    address = address.upper()
     async with session.get(
         f"{URL}/api/config/config_entries/entry", headers=headers
     ) as resp:
@@ -147,12 +151,19 @@ async def scanner_raw(
     if not any("raw_advertisement_data" in scanner for scanner in scanners):
         err = "diagnostics have no raw_advertisement_data for any scanner"
         raise HaError(err)
-    found = []
+    packets: dict[str, list[Packet]] = {}
     for scanner in scanners:
-        raw = scanner.get("raw_advertisement_data", {}).get(address)
-        if isinstance(raw, dict):
-            found.append((scanner.get("source", "?"), ast.literal_eval(raw["repr"])))
-    return found
+        ages = scanner.get("time_since_last_device_detection", {})
+        for address, raw in scanner.get("raw_advertisement_data", {}).items():
+            if isinstance(raw, dict):
+                packets.setdefault(address.upper(), []).append(
+                    (
+                        scanner.get("source", "?"),
+                        ast.literal_eval(raw["repr"]),
+                        float(ages.get(address, 0.0)),
+                    )
+                )
+    return packets
 
 
 async def main(argv: list[str]) -> None:
@@ -181,11 +192,15 @@ async def main(argv: list[str]) -> None:
                 ctx = flow["context"]
                 print(flow["flow_id"], flow["handler"], ctx.get("title_placeholders"))
         elif cmd == "confirm":
+            failed = []
             for flow_id in args:
                 result = await _flow(session, headers, flow_id, {})
                 print(flow_id, result.get("type"), result.get("title"))
                 if result.get("type") != "create_entry":
+                    failed.append(flow_id)
                     print("  not created:", result.get("errors") or result)
+            if failed:
+                sys.exit(f"not created: {' '.join(failed)}")
         elif cmd == "esphome":
             async with session.post(
                 f"{URL}/api/config/config_entries/flow",
@@ -200,7 +215,13 @@ async def main(argv: list[str]) -> None:
                 if len(args) < 2:
                     sys.exit("the device is encrypted: pass its API key")
                 result = await _flow(session, headers, flow_id, {"noise_psk": args[1]})
-            print(result.get("type"), result.get("title"), result.get("errors"))
+            if result.get("type") != "create_entry":
+                # A bad key, cannot_connect or already_configured is an HTTP 200.
+                sys.exit(
+                    f"not added: {result.get('step_id') or result.get('reason')} "
+                    f"{result.get('errors') or ''}"
+                )
+            print("added", result.get("title"))
         elif cmd == "delete":
             async with session.delete(
                 f"{URL}/api/config/config_entries/entry/{args[0]}", headers=headers
@@ -208,15 +229,21 @@ async def main(argv: list[str]) -> None:
                 print(await _checked(resp))
         elif cmd == "states":
             async with session.get(f"{URL}/api/states", headers=headers) as resp:
-                for state in await _checked(resp):
-                    if state["entity_id"].startswith(args[0]):
-                        print(state["entity_id"], state["state"], state["last_updated"])
+                matches = [
+                    s
+                    for s in await _checked(resp)
+                    if s["entity_id"].startswith(args[0])
+                ]
+            if not matches:
+                sys.exit(f"no entity starts with {args[0]}")
+            for state in matches:
+                print(state["entity_id"], state["state"], state["last_updated"])
         elif cmd == "raw":
-            found = await scanner_raw(session, headers, args[0])
-            if not found:
-                print("no scanner has a packet for", args[0].upper())
-            for scanner, raw in found:
-                print(scanner, raw.hex())
+            packets = await scanner_packets(session, headers)
+            if not (found := packets.get(args[0].upper())):
+                sys.exit(f"no scanner has a packet for {args[0].upper()}")
+            for source, raw, age in found:
+                print(source, f"{age:.0f}s ago", raw.hex())
         else:
             sys.exit(__doc__)
 

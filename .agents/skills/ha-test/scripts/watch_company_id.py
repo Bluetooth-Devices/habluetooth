@@ -17,16 +17,22 @@ and the entity states, and prints one line per event:
             case merging gets wrong
   REVISIT   a company ID seen earlier with a different payload: an ordinary
             value change
-  MISMATCH  the entity has disagreed with the packet for over 15 s
+  UPDATE    the same company ID with a new payload (humidity or battery)
+  MISMATCH  the entity has disagreed with the same packet for over 15 s
   RESYNC    the entity agrees again after a MISMATCH
   NOTFOUND  no scanner (or not SOURCE) has a packet for the device
   UNDECODED the packet has no manufacturer data in the expected layout
+  STALE     the scanner's last packet for the device is over 60 s old
   ERROR     a request failed; the watcher keeps going
 
-NOTFOUND, UNDECODED and multi-scanner warnings print when they change, so a
-quiet log means the devices are heard and agree. Without --source the watcher
-uses the first scanner diagnostics list and warns when more than one hears a
-device; pass the proxy's source (the address in the WATCHING line) to pin it.
+WATCHING, NOTFOUND, UNDECODED and STALE print when they change, so a quiet log
+means the devices are heard and agree. Packets are read before and after the
+states, and a device whose packet changed in between is not compared that
+time, so a packet arriving mid-poll cannot add up to a false MISMATCH.
+
+Without --source the watcher uses the first scanner diagnostics list and shows
+in the WATCHING line when more than one hears a device; pass the proxy's source
+(the address in the WATCHING line) to pin it.
 
 The decoder is ThermoPro's (TP35x, TP359, TP393): temperature is the signed
 little-endian int16 at bytes 1-2 of company ID + payload, in tenths of a
@@ -44,9 +50,10 @@ from pathlib import Path
 import aiohttp
 
 sys.path.insert(0, str(Path(__file__).parent))
-from hacli import URL, HaError, _checked, scanner_raw
+from hacli import URL, HaError, Packet, _checked, scanner_packets
 
 MISMATCH_SECONDS = 15
+STALE_SECONDS = 60
 POLL_SECONDS = 5
 
 
@@ -82,10 +89,11 @@ class Watcher:
 
     def __init__(self, devices: dict[str, str], source: str | None) -> None:
         self.devices = {address.upper(): prefix for address, prefix in devices.items()}
-        self.source = source
-        self.last: dict[str, int] = {}
+        self.source = source.upper() if source else None
+        self.last: dict[str, tuple[int, bytes]] = {}
         self.payloads: dict[str, dict[int, bytes]] = {a: {} for a in self.devices}
-        self.behind: dict[str, tuple[float, bool]] = {}
+        # address -> (since, reported, reading being waited for)
+        self.behind: dict[str, tuple[float, bool, tuple[float, int]]] = {}
         self.status: dict[str, str] = {}
 
     def _status(self, now: str, address: str, status: str) -> None:
@@ -94,30 +102,48 @@ class Watcher:
             self.status[address] = status
             print(f"{now} {status}", flush=True)
 
+    def _pick(self, packets: dict[str, list[Packet]], address: str) -> list[Packet]:
+        found = packets.get(address, [])
+        if self.source:
+            found = [p for p in found if p[0].upper() == self.source]
+        return found
+
     async def poll(
         self, session: aiohttp.ClientSession, headers: dict[str, str]
     ) -> None:
-        """Read the states and each device's packet once, and print what changed."""
+        """
+        Read packets, then states, then packets again, and print what changed.
+
+        A device whose packet changed between the two reads is not compared
+        this time: its entity may not have been updated yet when the states
+        were read.
+        """
+        before = await scanner_packets(session, headers)
         async with session.get(f"{URL}/api/states") as resp:
             states = {s["entity_id"]: s["state"] for s in await _checked(resp)}
+        after = await scanner_packets(session, headers)
         now = time.strftime("%H:%M:%S")
         for address, prefix in self.devices.items():
-            raws = await scanner_raw(session, headers, address)
-            if self.source:
-                raws = [r for r in raws if r[0].upper() == self.source.upper()]
-            if not raws:
+            if not (found := self._pick(after, address)):
                 where = f" from {self.source}" if self.source else ""
                 self._status(now, address, f"NOTFOUND {prefix} no packet{where}")
                 continue
-            source, raw = raws[0]
+            source, raw, age = found[0]
             if not (decoded := decode(raw)):
                 self._status(now, address, f"UNDECODED {prefix} {raw.hex()}")
                 continue
-            others = "" if len(raws) == 1 or self.source else f" (+{len(raws) - 1})"
-            self._status(now, address, f"WATCHING {prefix} via {source}{others}")
-            self._compare(now, address, prefix, decoded, states)
+            if age > STALE_SECONDS:
+                self._status(now, address, f"STALE {prefix} last packet over 60 s ago")
+            else:
+                others = (
+                    "" if len(found) == 1 or self.source else f" (+{len(found) - 1})"
+                )
+                self._status(now, address, f"WATCHING {prefix} via {source}{others}")
+            self._event(now, address, prefix, decoded, states)
+            settled = any(p[1] == raw for p in self._pick(before, address))
+            self._compare(now, address, prefix, decoded, states, settled)
 
-    def _compare(
+    def _event(
         self,
         now: str,
         address: str,
@@ -126,31 +152,61 @@ class Watcher:
         states: dict[str, str],
     ) -> None:
         company_id, payload, temp, humidity = decoded
-        ent_t = states.get(f"{prefix}_temperature")
-        ent_h = states.get(f"{prefix}_humidity")
         seen = self.payloads[address]
-        if self.last.get(address) != company_id:
+        previous = self.last.get(address)
+        if previous is None or previous[0] != company_id:
             if company_id not in seen:
                 kind = "NEW"
             elif seen[company_id] == payload:
                 kind = "RETURN"
             else:
                 kind = "REVISIT"
-            self.last[address] = company_id
+        elif previous[1] != payload:
+            kind = "UPDATE"  # same company ID, new humidity or battery
+        else:
+            kind = None
+        self.last[address] = (company_id, payload)
+        seen[company_id] = payload
+        if kind:
             print(
                 f"{now} {kind} {prefix} id=0x{company_id:04x} "
-                f"raw={temp} {humidity}% entity={ent_t} {ent_h}%",
+                f"raw={temp} {humidity}% "
+                f"entity={states.get(f'{prefix}_temperature')} "
+                f"{states.get(f'{prefix}_humidity')}%",
                 flush=True,
             )
-        seen[company_id] = payload
+
+    def _compare(
+        self,
+        now: str,
+        address: str,
+        prefix: str,
+        decoded: tuple[int, bytes, float, int],
+        states: dict[str, str],
+        settled: bool,
+    ) -> None:
+        _, _, temp, humidity = decoded
+        ent_t = states.get(f"{prefix}_temperature")
+        ent_h = states.get(f"{prefix}_humidity")
         if _agrees(ent_t, ent_h, temp, humidity):
             if address in self.behind:
-                print(f"{now} RESYNC {prefix} entity={ent_t} {ent_h}%", flush=True)
-            self.behind.pop(address, None)
+                if self.behind[address][1]:
+                    print(f"{now} RESYNC {prefix} entity={ent_t} {ent_h}%", flush=True)
+                del self.behind[address]
             return
-        since, reported = self.behind.setdefault(address, (time.monotonic(), False))
+        if not settled:
+            return
+        reading = (temp, humidity)
+        since, reported, waiting_for = self.behind.get(
+            address, (time.monotonic(), False, reading)
+        )
+        if waiting_for != reading:
+            # A new reading restarts the grace period: only the same packet
+            # disagreeing for MISMATCH_SECONDS counts.
+            since, reported = time.monotonic(), False
+        self.behind[address] = (since, reported, reading)
         if not reported and time.monotonic() - since > MISMATCH_SECONDS:
-            self.behind[address] = (since, True)
+            self.behind[address] = (since, True, reading)
             print(
                 f"{now} MISMATCH {prefix} raw={temp} {humidity}% "
                 f"entity={ent_t} {ent_h}%",

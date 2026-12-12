@@ -31,6 +31,9 @@ homeassistant:
   time_zone: UTC
 api:
 config:
+# Loaded explicitly: hacli.py uses the websocket and the raw packets in diagnostics.
+diagnostics:
+websocket_api:
 onboarding:
 logger:
   default: warning
