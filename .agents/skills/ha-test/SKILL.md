@@ -104,7 +104,7 @@ habluetooth==X.Y.Z`; without `--reinstall-package` uv keeps the PR build when it
   raw packet (ThermoPro layout) and prints NEW, RETURN, REVISIT, UPDATE, MISMATCH and RESYNC lines against its
   entities. It also prints WATCHING (with the scanner used), NOTFOUND, UNDECODED and STALE (no packet for 60 s)
   whenever a device's status changes, so a quiet log means the devices are heard and agree; when more than one scanner hears a device, pass the proxy's source.
-  Run it in the background into a log and follow the log with a filter for those words and `ERROR`.
+  Run it in the background into a log and follow the whole log: every line is an event, so do not filter it.
 
 ## When the PR keeps moving
 

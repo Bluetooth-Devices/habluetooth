@@ -237,7 +237,9 @@ async def main(scratch: Path, devices: dict[str, str], source: str | None) -> No
     headers = {"Authorization": f"Bearer {(scratch / 'token').read_text().strip()}"}
     watcher = Watcher(devices, source)
     last_error, last_printed = None, 0.0
-    async with aiohttp.ClientSession(headers=headers) as session:
+    # A stalled Home Assistant becomes an ERROR line, not a silent hang.
+    timeout = aiohttp.ClientTimeout(total=3 * POLL_SECONDS)
+    async with aiohttp.ClientSession(headers=headers, timeout=timeout) as session:
         while True:
             try:
                 await watcher.poll(session, headers)

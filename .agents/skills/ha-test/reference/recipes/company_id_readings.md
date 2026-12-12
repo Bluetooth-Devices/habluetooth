@@ -17,8 +17,9 @@ ID + payload, temperature the signed int16 at bytes 1-2 in tenths of a degree, h
 Flow:
 
 1. Start the watcher in the background:
-   `watch_company_id.py SCRATCH AA:BB:CC:DD:EE:FF=sensor.tp393_xxxx > watch.log`, and follow the log filtered on
-   `NEW|RETURN|REVISIT|MISMATCH|RESYNC|ERROR`.
+   `watch_company_id.py SCRATCH AA:BB:CC:DD:EE:FF=sensor.tp393_xxxx > watch.log`, and follow the whole log unfiltered:
+   every line is an event, and the health lines (STALE, UNSETTLED, NOTFOUND, ERROR) say when a quiet stretch
+   means nothing was compared.
 2. Have a person hold the sensor in a hand for a minute, then put it down. Warming walks the temperature through
    new company IDs and cooling walks back through the same ones. Only the low byte of the temperature is in the
    company ID; humidity and battery are in the payload, so a returning temperature with a different humidity is a
