@@ -5538,3 +5538,35 @@ async def test_apple_proximity_pairing_not_filtered(
     assert len(seen) == 1
     assert address in manager._all_history
     cancel()
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("enable_bluetooth")
+async def test_same_source_manufacturer_data_order(
+    register_hci0_scanner: None,
+) -> None:
+    """
+    A new dict from the same scanner is dispatched only if its order changed.
+
+    Bleak scanners build a new dict for every advertisement, so an equal dict
+    in the same order is a repeat, while an earlier company ID that moved is a
+    returning reading.
+    """
+    manager = get_manager()
+    address = "44:44:33:11:23:49"
+    device = generate_ble_device(address, "tp357")
+
+    def _inject(manufacturer_data: dict[int, bytes]) -> None:
+        inject_advertisement_with_source(
+            device,
+            generate_advertisement_data(manufacturer_data=manufacturer_data),
+            "hci0",
+        )
+
+    seen: list[BluetoothServiceInfoBleak] = []
+    with patch.object(manager, "_subclass_discover_info", seen.append):
+        _inject({0x01C2: b"\x01", 0x02C2: b"\x01", 0x0A: b"\x02"})
+        _inject({0x01C2: b"\x01", 0x02C2: b"\x01", 0x0A: b"\x02"})
+        assert len(seen) == 1
+        _inject({0x02C2: b"\x01", 0x01C2: b"\x01", 0x0A: b"\x02"})
+        assert len(seen) == 2

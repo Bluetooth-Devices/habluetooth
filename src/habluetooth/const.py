@@ -101,6 +101,10 @@ SCANNER_WATCHDOG_TIMEOUT: Final = 90
 # the SCANNER_WATCHDOG_TIMEOUT without seeing anything
 SCANNER_WATCHDOG_INTERVAL: Final = timedelta(seconds=30)
 
+# Most company IDs kept in a device's merged manufacturer data; the least
+# recently seen is dropped first.
+MAX_MERGED_MANUFACTURER_IDS: Final = 16
+
 # Bound for disconnecting a removed scanner's clients; a proxy that is gone
 # may never answer, and a pending task would strongly reference the client.
 CLIENT_DISCONNECT_TIMEOUT: Final = 10.0

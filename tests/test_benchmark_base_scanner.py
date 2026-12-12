@@ -1308,3 +1308,84 @@ def test_seed_name_cache_prefix_rule_paths(benchmark: BenchmarkFixture) -> None:
             manager.seed_name_cache(address, long)
             # truncation: name shorter than cached, prefix match -> keep
             manager.seed_name_cache(address, short)
+
+
+async def _bench_manufacturer_packets(
+    benchmark: BenchmarkFixture, packets: list[dict[int, bytes]]
+) -> None:
+    """Benchmark sending the packets, one dict per packet, through a remote scanner."""
+    manager = get_manager()
+    connector = HaBluetoothConnector(
+        MockBleakClient, "mock_bleak_client", lambda: False
+    )
+    scanner = BaseHaRemoteScanner("esp32", "esp32", connector, True)
+    unsetup = scanner.async_setup()
+    cancel = manager.async_register_scanner(scanner)
+    _address = "44:44:33:11:23:45"
+    _service_uuids: list[str] = []
+    _service_data: dict[str, bytes] = {}
+    _details = {"scanner_specific_data": "test"}
+    _now = monotonic_time_coarse()
+
+    def run():
+        for packet in packets:
+            scanner._async_on_advertisement(
+                _address,
+                -60,
+                "dev",
+                _service_uuids,
+                _service_data,
+                packet,
+                None,
+                _details,
+                _now,
+            )
+
+    run()  # Prime the merged data so the benchmark measures the steady state.
+    benchmark(run)
+
+    cancel()
+    unsetup()
+
+
+@pytest.mark.usefixtures("enable_bluetooth")
+@pytest.mark.asyncio
+async def test_inject_100_same_manufacturer_data_new_dicts(
+    benchmark: BenchmarkFixture,
+) -> None:
+    """A stable device whose scanner builds a new dict for every packet."""
+    await _bench_manufacturer_packets(
+        benchmark, [{0x0969: b"\x01\x02\x03\x04"} for _ in range(100)]
+    )
+
+
+@pytest.mark.usefixtures("enable_bluetooth")
+@pytest.mark.asyncio
+async def test_inject_100_alternating_manufacturer_ids(
+    benchmark: BenchmarkFixture,
+) -> None:
+    """A device that alternates two company IDs, e.g. an iBeacon and vendor data."""
+    await _bench_manufacturer_packets(
+        benchmark,
+        [
+            {0x004C: b"\x02\x15" + bytes(21)}
+            if i % 2
+            else {0xEC88: b"\x00\x03\x5a\x1b\x64\x00"}
+            for i in range(100)
+        ],
+    )
+
+
+@pytest.mark.usefixtures("enable_bluetooth")
+@pytest.mark.asyncio
+async def test_inject_100_same_two_manufacturer_ids_new_dicts(
+    benchmark: BenchmarkFixture,
+) -> None:
+    """A device that sends the same two company IDs, parsed into a new dict."""
+    await _bench_manufacturer_packets(
+        benchmark,
+        [
+            {0x004C: b"\x02\x15" + bytes(21), 0xEC88: b"\x00\x03\x5a\x1b\x64\x00"}
+            for _ in range(100)
+        ],
+    )
