@@ -54,6 +54,7 @@ sensor.tp393_9376_temperature and _humidity are compared.
 from __future__ import annotations
 
 import asyncio
+import math
 import sys
 import time
 from pathlib import Path
@@ -120,7 +121,9 @@ class Watcher:
         found = packets.get(address, [])
         if self.source:
             found = [p for p in found if p[0].upper() == self.source]
-        return sorted(found, key=lambda p: p[1] is None)
+        # Parsed packets first, freshest first, so one scanner's stale entry
+        # does not hide another that hears the device now.
+        return sorted(found, key=lambda p: (p[1] is None, p[2]))
 
     def _skip(self, now: str, address: str, status: str) -> None:
         """
@@ -167,7 +170,8 @@ class Watcher:
                 continue
             if age > STALE_SECONDS:
                 # A reception gap, not a merge bug: the entity may be unavailable.
-                self._skip(now, address, f"STALE {prefix} no packet for over 60 s")
+                why = "for over 60 s" if math.isfinite(age) else "age unknown"
+                self._skip(now, address, f"STALE {prefix} no packet {why}")
                 continue
             settled = any(p[:2] == (source, raw) for p in self._pick(before, address))
             self._event(now, address, prefix, decoded, states, settled)
@@ -239,13 +243,14 @@ class Watcher:
         _, _, temp, humidity = decoded
         ent_t = states.get(f"{prefix}_temperature")
         ent_h = states.get(f"{prefix}_humidity")
+        if not settled:
+            # Not evidence either way: it neither resyncs nor starts a timer.
+            return
         if _agrees(ent_t, ent_h, temp, humidity):
             if address in self.behind:
                 if self.behind[address][1]:
                     print(f"{now} RESYNC {prefix} entity={ent_t} {ent_h}%", flush=True)
                 del self.behind[address]
-            return
-        if not settled:
             return
         # Timed from the first disagreement on a settled sample, across new
         # readings, so an entity stuck while the reading keeps changing is

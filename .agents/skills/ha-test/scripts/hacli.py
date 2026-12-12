@@ -30,6 +30,8 @@ from typing import Any
 import aiohttp
 
 URL = os.environ.get("HA_URL", "http://127.0.0.1:8123")
+# A stalled Home Assistant becomes an error exit, not a silent hang.
+TIMEOUT_SECONDS = 30
 
 
 class HaError(RuntimeError):
@@ -99,7 +101,9 @@ async def _onboard(session: aiohttp.ClientSession, scratch: Path) -> None:
 
 async def _ws(session: aiohttp.ClientSession, token: str, msg: dict[str, Any]) -> Any:
     """Send one websocket command and return its result, or raise on failure."""
-    async with session.ws_connect(f"{URL}/api/websocket") as ws:
+    async with session.ws_connect(
+        f"{URL}/api/websocket", receive_timeout=TIMEOUT_SECONDS
+    ) as ws:
         await ws.receive_json()
         await ws.send_json({"type": "auth", "access_token": token})
         if (auth := await ws.receive_json()).get("type") != "auth_ok":
@@ -174,6 +178,10 @@ async def scanner_packets(
     if not any("raw_advertisement_data" in scanner for scanner in scanners):
         err = "diagnostics have no raw_advertisement_data for any scanner"
         raise HaError(err)
+    if not any("time_since_last_device_detection" in s for s in scanners):
+        # Without it every packet would look stale, pointing at the radio.
+        err = "diagnostics have no time_since_last_device_detection for any scanner"
+        raise HaError(err)
     packets: dict[str, list[Packet]] = {}
     skipped = 0
     for scanner in scanners:
@@ -204,7 +212,8 @@ async def scanner_packets(
 
 async def main(argv: list[str]) -> None:
     scratch, cmd, args = Path(argv[1]), argv[2], argv[3:]
-    async with aiohttp.ClientSession() as session:
+    timeout = aiohttp.ClientTimeout(total=TIMEOUT_SECONDS)
+    async with aiohttp.ClientSession(timeout=timeout) as session:
         if cmd == "onboard":
             await _onboard(session, scratch)
             return
@@ -228,6 +237,8 @@ async def main(argv: list[str]) -> None:
                 ctx = flow["context"]
                 print(flow["flow_id"], flow["handler"], ctx.get("title_placeholders"))
         elif cmd == "confirm":
+            if not args:
+                sys.exit("confirm needs at least one FLOW_ID (see flows)")
             failed = []
             for flow_id in args:
                 result = await _flow(session, headers, flow_id, {})
@@ -293,5 +304,5 @@ if __name__ == "__main__":
         sys.exit(__doc__)
     try:
         asyncio.run(main(sys.argv))
-    except HaError as err:
+    except (HaError, aiohttp.ClientError, TimeoutError) as err:
         sys.exit(f"error: {err}")
