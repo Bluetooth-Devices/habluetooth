@@ -22,9 +22,10 @@ and the entity states, and prints one line per event:
   RESYNC    the entity agrees again after a MISMATCH
   NOTFOUND  no scanner (or not SOURCE) has a packet for the device
   UNDECODED the packet has no manufacturer data in the expected layout
-  UNPARSED  diagnostics list the device but its entry holds no packet bytes
-  UNSETTLED the packet changed during each of the last 6 polls, so the
-            device has not been compared for 30 s
+  UNPARSED  the scanner's diagnostics entry for the device holds no bytes
+  UNSETTLED the packet changed during each of the last 6 polls or more, so
+            the device has not been compared for 30 s; WATCHING again marks
+            the return to compared samples
   STALE     the scanner's last packet for the device is over 60 s old (or has
             no age); the device is not compared until packets resume
   ERROR     a request failed; the watcher keeps going and repeats the line
@@ -111,10 +112,23 @@ class Watcher:
             print(f"{now} {status}", flush=True)
 
     def _pick(self, packets: dict[str, list[Packet]], address: str) -> list[Packet]:
+        """Return the device's packets, from SOURCE only if set, parsed ones first."""
         found = packets.get(address, [])
         if self.source:
             found = [p for p in found if p[0].upper() == self.source]
-        return found
+        return sorted(found, key=lambda p: p[1] is None)
+
+    def _skip(self, now: str, address: str, status: str) -> None:
+        """
+        Print ``status`` for a device that cannot be compared this poll.
+
+        The grace period starts over when packets resume. A MISMATCH already
+        printed stays pending, so its RESYNC still prints.
+        """
+        self._status(now, address, status)
+        self.unsettled.pop(address, None)
+        if address in self.behind and not self.behind[address][1]:
+            del self.behind[address]
 
     async def poll(
         self, session: aiohttp.ClientSession, headers: dict[str, str]
@@ -132,34 +146,38 @@ class Watcher:
         after = await scanner_packets(session, headers)
         now = time.strftime("%H:%M:%S")
         for address, prefix in self.devices.items():
-            if address in after and not after[address]:
-                self._status(now, address, f"UNPARSED {prefix} entry holds no bytes")
-                continue
             if not (found := self._pick(after, address)):
                 where = f" from {self.source}" if self.source else ""
-                self._status(now, address, f"NOTFOUND {prefix} no packet{where}")
+                self._skip(now, address, f"NOTFOUND {prefix} no packet{where}")
                 continue
             source, raw, age = found[0]
+            if raw is None:
+                self._skip(now, address, f"UNPARSED {prefix} {source} holds no bytes")
+                continue
             if not (decoded := decode(raw)):
-                self._status(now, address, f"UNDECODED {prefix} {raw.hex()}")
+                self._skip(now, address, f"UNDECODED {prefix} {raw.hex()}")
                 continue
             if age > STALE_SECONDS:
                 # A reception gap, not a merge bug: the entity may be unavailable.
-                self._status(now, address, f"STALE {prefix} no packet for over 60 s")
-                self.behind.pop(address, None)
+                self._skip(now, address, f"STALE {prefix} no packet for over 60 s")
                 continue
-            others = "" if len(found) == 1 or self.source else f" (+{len(found) - 1})"
-            self._status(now, address, f"WATCHING {prefix} via {source}{others}")
             self._event(now, address, prefix, decoded, states)
             settled = any(p[:2] == (source, raw) for p in self._pick(before, address))
             unsettled = 0 if settled else self.unsettled.get(address, 0) + 1
             self.unsettled[address] = unsettled
-            if unsettled == UNSETTLED_POLLS:
-                print(
-                    f"{now} UNSETTLED {prefix} packet changed during every poll "
-                    f"for {UNSETTLED_POLLS * POLL_SECONDS} s: not compared",
-                    flush=True,
+            if unsettled >= UNSETTLED_POLLS:
+                # A status, so it shows again after an ERROR and WATCHING
+                # marks the return to settled samples.
+                self._status(
+                    now,
+                    address,
+                    f"UNSETTLED {prefix} packet changed during every poll "
+                    f"for {UNSETTLED_POLLS * POLL_SECONDS} s or more: not compared",
                 )
+            else:
+                many = len(found) > 1 and not self.source
+                others = f" (+{len(found) - 1})" if many else ""
+                self._status(now, address, f"WATCHING {prefix} via {source}{others}")
             self._compare(now, address, prefix, decoded, states, settled)
 
     def _event(
