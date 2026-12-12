@@ -185,6 +185,8 @@ select = [
 "conftest.py" = ["D100"]
 # Sphinx config: ``copyright`` is the Sphinx convention, file is not a package
 "docs/conf.py" = ["D100", "A001", "INP001"]
+# Agent skill scripts: command-line tools that print, outside the package
+".agents/**/*" = ["C901", "D103", "INP001", "T201"]
 # Example scripts intentionally use print and aren't a package
 "examples/*" = ["INP001", "T201"]
 # Standalone diagnostic scripts run by hand on a Bluetooth host
