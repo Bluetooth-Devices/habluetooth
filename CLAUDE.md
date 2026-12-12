@@ -148,7 +148,7 @@ Tests use `pytest-asyncio` (no auto-mode — mark coroutines explicitly) and
 
 A change to what reaches integrations (merging, dispatch, ownership) also gets
 an end-to-end run in a throwaway Home Assistant with real devices through an
-ESPHome proxy: follow the `ha-test` skill in `.claude/skills/ha-test`.
+ESPHome proxy: follow the `ha-test` skill in `.agents/skills/ha-test`.
 
 ## Coding conventions
 

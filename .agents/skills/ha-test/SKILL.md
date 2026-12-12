@@ -8,7 +8,7 @@ allowed-tools: Read, Write, Edit, Bash, Glob, Grep
 
 The goal is evidence a reviewer can trust: which habluetooth build ran in which Home Assistant, which scanner
 heard which device, what the integration's entities did against the raw packets, and the same flow on a `main`
-build when the behavior could be pre-existing. `$SKILL` below is this directory (`.claude/skills/ha-test`).
+build when the behavior could be pre-existing. `$SKILL` below is this directory (`.agents/skills/ha-test`).
 
 ## Ground rules
 
