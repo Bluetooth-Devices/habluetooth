@@ -77,7 +77,10 @@ async def _onboard(session: aiohttp.ClientSession, scratch: Path) -> None:
     if not isinstance(long_lived, str) or not long_lived:
         err = f"no long-lived token: {long_lived!r}"
         raise HaError(err)
-    (scratch / "token").write_text(long_lived)
+    token_file = scratch / "token"
+    token_file.touch(mode=0o600)
+    token_file.chmod(0o600)
+    token_file.write_text(long_lived)
     for step, body in (
         ("core_config", {}),
         ("analytics", {}),

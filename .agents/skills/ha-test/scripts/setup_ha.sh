@@ -12,7 +12,9 @@ tree=${2:?habluetooth tree}
 version=${3:-}
 py=${PYTHON:-python3.14}
 
+# Owner-only: the scratch dir holds a long-lived token for the instance.
 mkdir -p "$scratch/config"
+chmod 700 "$scratch"
 uv venv -q -p "$py" "$scratch/venv"
 export VIRTUAL_ENV="$scratch/venv"
 uv pip install -q "homeassistant${version:+==$version}"

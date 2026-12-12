@@ -11,14 +11,17 @@ Bluetooth diagnostics (updated on every packet, even one the manager drops)
 and the entity states, and prints one line per event:
 
   WATCHING  the first packet decoded for a device, with the scanner it came from
-  NEW       a company ID not seen before
+  NEW       a company ID not seen before (event lines end in "unsettled"
+            when the packet arrived after the states were read; such a line
+            is not evidence either way)
   RETURN    a company ID seen earlier, not the previous one, with the same
             payload as then: the merged entry already holds it, which is the
             case merging gets wrong
   REVISIT   a company ID seen earlier with a different payload: an ordinary
             value change
   UPDATE    the same company ID with a new payload (humidity or battery)
-  MISMATCH  the entity has disagreed with the same packet for over 15 s
+  MISMATCH  the entity has disagreed with settled packets for over 15 s,
+            even if the reading kept changing; it stays open until RESYNC
   RESYNC    the entity agrees again after a MISMATCH
   NOTFOUND  no scanner (or not SOURCE) has a packet for the device
   UNDECODED the packet has no manufacturer data in the expected layout
@@ -32,8 +35,9 @@ and the entity states, and prints one line per event:
             every 5 minutes while it keeps failing
   RECOVERED a poll succeeded after an ERROR
 
-WATCHING, NOTFOUND, UNDECODED and STALE print when they change, so a quiet log
-means the devices are heard and agree. Packets are read before and after the
+WATCHING, NOTFOUND, UNDECODED, UNPARSED, STALE and UNSETTLED are statuses:
+each prints when a device's status changes (and again after an ERROR), so a
+quiet log means the devices are heard and agree. Packets are read before and after the
 states, and a device whose packet changed in between is not compared that
 time, so a packet arriving mid-poll cannot add up to a false MISMATCH.
 
@@ -100,8 +104,8 @@ class Watcher:
         self.source = source.upper() if source else None
         self.last: dict[str, tuple[int, bytes]] = {}
         self.payloads: dict[str, dict[int, bytes]] = {a: {} for a in self.devices}
-        # address -> (since, reported, reading being waited for)
-        self.behind: dict[str, tuple[float, bool, tuple[float, int]]] = {}
+        # address -> (first settled disagreement, MISMATCH printed)
+        self.behind: dict[str, tuple[float, bool]] = {}
         self.status: dict[str, str] = {}
         self.unsettled: dict[str, int] = {}
 
@@ -161,8 +165,8 @@ class Watcher:
                 # A reception gap, not a merge bug: the entity may be unavailable.
                 self._skip(now, address, f"STALE {prefix} no packet for over 60 s")
                 continue
-            self._event(now, address, prefix, decoded, states)
             settled = any(p[:2] == (source, raw) for p in self._pick(before, address))
+            self._event(now, address, prefix, decoded, states, settled)
             unsettled = 0 if settled else self.unsettled.get(address, 0) + 1
             self.unsettled[address] = unsettled
             if unsettled >= UNSETTLED_POLLS:
@@ -187,6 +191,7 @@ class Watcher:
         prefix: str,
         decoded: tuple[int, bytes, float, int],
         states: dict[str, str],
+        settled: bool,
     ) -> None:
         company_id, payload, temp, humidity = decoded
         seen = self.payloads[address]
@@ -209,7 +214,9 @@ class Watcher:
                 f"{now} {kind} {prefix} id=0x{company_id:04x} "
                 f"raw={temp} {humidity}% "
                 f"entity={states.get(f'{prefix}_temperature')} "
-                f"{states.get(f'{prefix}_humidity')}%",
+                f"{states.get(f'{prefix}_humidity')}%"
+                # The packet arrived after the states were read: not evidence.
+                + ("" if settled else " (unsettled: entity read first)"),
                 flush=True,
             )
 
@@ -233,17 +240,12 @@ class Watcher:
             return
         if not settled:
             return
-        reading = (temp, humidity)
-        since, reported, waiting_for = self.behind.get(
-            address, (time.monotonic(), False, reading)
-        )
-        if waiting_for != reading:
-            # A new reading restarts the grace period: only the same packet
-            # disagreeing for MISMATCH_SECONDS counts.
-            since, reported = time.monotonic(), False
-        self.behind[address] = (since, reported, reading)
+        # Timed from the first disagreement on a settled sample, across new
+        # readings, so an entity stuck while the reading keeps changing is
+        # still caught; a printed MISMATCH stays open until RESYNC.
+        since, reported = self.behind.setdefault(address, (time.monotonic(), False))
         if not reported and time.monotonic() - since > MISMATCH_SECONDS:
-            self.behind[address] = (since, True, reading)
+            self.behind[address] = (since, True)
             print(
                 f"{now} MISMATCH {prefix} raw={temp} {humidity}% "
                 f"entity={ent_t} {ent_h}%",

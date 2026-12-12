@@ -26,7 +26,8 @@ Flow:
    REVISIT, an ordinary value change that main also dispatches. The case the PR fixes is a RETURN: the same
    company ID and the same payload as the last time that ID was seen. Those come once the sensor settles and its
    readings wobble by a tenth of a degree at a steady humidity, usually within 30 minutes.
-3. Pass: every RETURN line shows the entity at the packet's value and no MISMATCH appears. On a build without the
+3. Pass: every settled RETURN line (one not marked unsettled) shows the entity at the packet's value and no MISMATCH
+   appears. On a build without the
    fix a RETURN shows the entity still on the previous reading, followed by a MISMATCH 15 s later that only clears
    (RESYNC) when the sensor sends a payload the merged data does not hold yet.
 

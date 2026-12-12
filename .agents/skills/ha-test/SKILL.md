@@ -102,8 +102,10 @@ habluetooth==X.Y.Z`; without `--reinstall-package` uv keeps the PR build when it
   states and each scanner's last raw packet, over the REST and websocket APIs.
 - `watch_company_id.py SCRATCH [--source SOURCE] ADDRESS=ENTITY_PREFIX ...`: every 5 s, decodes each device's last
   raw packet (ThermoPro layout) and prints NEW, RETURN, REVISIT, UPDATE, MISMATCH and RESYNC lines against its
-  entities. It also prints WATCHING (with the scanner used), NOTFOUND, UNDECODED and STALE (no packet for 60 s)
-  whenever a device's status changes, so a quiet log means the devices are heard and agree; when more than one scanner hears a device, pass the proxy's source.
+  entities. It also prints the statuses WATCHING (with the scanner used), NOTFOUND, UNDECODED, UNPARSED, STALE (no
+  packet for 60 s) and UNSETTLED whenever a device's status changes, so a quiet log means the devices are heard and
+  agree. An event line marked unsettled is not evidence. When more than one scanner hears a device, pass the proxy's
+  source.
   Run it in the background into a log and follow the whole log: every line is an event, so do not filter it.
 
 ## When the PR keeps moving
