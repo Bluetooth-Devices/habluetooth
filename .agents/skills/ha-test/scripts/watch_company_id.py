@@ -29,17 +29,20 @@ and the entity states, and prints one line per event:
   UNSETTLED the packet changed during each of the last 6 polls or more, so
             the device has not been compared for 30 s; WATCHING again marks
             the return to compared samples
+  NOENTITY  the _temperature or _humidity entity does not exist (check the
+            ENTITY_PREFIX); the device is not compared
   STALE     the scanner's last packet for the device is over 60 s old (or has
             no age); the device is not compared until packets resume
   ERROR     a request failed; the watcher keeps going and repeats the line
             every 5 minutes while it keeps failing
   RECOVERED a poll succeeded after an ERROR
 
-WATCHING, NOTFOUND, UNDECODED, UNPARSED, STALE and UNSETTLED are statuses:
-each prints when a device's status changes (and again after an ERROR), so a
-quiet log means the devices are heard and agree. Packets are read before and after the
-states, and a device whose packet changed in between is not compared that
-time, so a packet arriving mid-poll cannot add up to a false MISMATCH.
+WATCHING, NOTFOUND, UNDECODED, UNPARSED, NOENTITY, STALE and UNSETTLED are
+statuses: each prints when a device's status changes (and again after an
+ERROR), so a quiet log means the devices are heard and agree. Packets are read
+before and after the states, and a device whose packet changed in between is
+not compared that time, so a packet arriving mid-poll cannot add up to a false
+MISMATCH.
 
 Without --source the watcher uses the first scanner diagnostics list and shows
 in the WATCHING line when more than one hears a device; pass the proxy's source
@@ -125,6 +128,19 @@ class Watcher:
         # does not hide another that hears the device now.
         return sorted(found, key=lambda p: (p[1] is None, p[2]))
 
+    def outage(self) -> None:
+        """
+        Forget per-poll state after a failed poll.
+
+        Statuses print again once polls succeed, and timers for MISMATCHes not
+        printed yet start over, so the gap does not count as disagreement.
+        """
+        self.status.clear()
+        self.unsettled.clear()
+        for address, (_, reported) in list(self.behind.items()):
+            if not reported:
+                del self.behind[address]
+
     def _skip(self, now: str, address: str, status: str) -> None:
         """
         Print ``status`` for a device that cannot be compared this poll.
@@ -172,6 +188,15 @@ class Watcher:
                 # A reception gap, not a merge bug: the entity may be unavailable.
                 why = "for over 60 s" if math.isfinite(age) else "age unknown"
                 self._skip(now, address, f"STALE {prefix} no packet {why}")
+                continue
+            missing = [
+                f"{prefix}_{kind}"
+                for kind in ("temperature", "humidity")
+                if f"{prefix}_{kind}" not in states
+            ]
+            if missing:
+                # A typo in the prefix, not a regression: never a MISMATCH.
+                self._skip(now, address, f"NOENTITY {' '.join(missing)}")
                 continue
             settled = any(p[:2] == (source, raw) for p in self._pick(before, address))
             self._event(now, address, prefix, decoded, states, settled)
@@ -287,8 +312,7 @@ async def main(scratch: Path, devices: dict[str, str], source: str | None) -> No
                 if error != last_error or time.monotonic() - last_printed > 300:
                     print(f"{time.strftime('%H:%M:%S')} ERROR {error}", flush=True)
                     last_error, last_printed = error, time.monotonic()
-                # Print each device's status again once polls succeed.
-                watcher.status.clear()
+                watcher.outage()
             await asyncio.sleep(POLL_SECONDS)
 
 
