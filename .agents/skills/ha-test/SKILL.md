@@ -69,9 +69,10 @@ FLOW_ID ...`; leave the rest (other LAN devices, the local adapter).
 7. **Control run**: reinstall habluetooth into the scratch venv with the same cleanup as the PR build, from `main`
    (`rm -rf <main worktree>/build && uv pip install --python SCRATCH/venv/bin/python --no-cache
 --reinstall-package habluetooth <main worktree>`) or from the release the `bluetooth` manifest pins when it
-   predates the change (`uv pip install --python SCRATCH/venv/bin/python habluetooth==X.Y.Z`). Restart Home
-   Assistant with `--skip-pip-packages habluetooth`, check the running build (rule 4) and repeat the flow. Name the
-   control build in the report.
+   predates the change (`uv pip install --python SCRATCH/venv/bin/python --no-cache --reinstall-package habluetooth
+habluetooth==X.Y.Z`; without `--reinstall-package` uv keeps the PR build when it carries the same version).
+   Restart Home Assistant with `--skip-pip-packages habluetooth`, check the running build (rule 4) and repeat the
+   flow. Name the control build in the report.
 8. **Clean up**: while Home Assistant still runs, delete the proxy's entry (`hacli.py SCRATCH delete ENTRY_ID`); then
    stop Home Assistant and the watchers, and tell the owner the proxy is free again.
 9. **Report** as a comment on the PR, never in its description. Every result comment starts with this two-line

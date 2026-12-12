@@ -132,7 +132,8 @@ async def scanner_packets(
 
     Raises ``HaError`` when there is no Bluetooth entry or diagnostics have no
     raw packets at all, so a missing address means no scanner heard the device.
-    One diagnostics request covers every device.
+    An address whose entries hold no bytes maps to an empty list. One
+    diagnostics request covers every device.
     """
     async with session.get(
         f"{URL}/api/config/config_entries/entry", headers=headers
@@ -157,10 +158,15 @@ async def scanner_packets(
     for scanner in scanners:
         ages = scanner.get("time_since_last_device_detection", {})
         for address, raw in scanner.get("raw_advertisement_data", {}).items():
-            if not isinstance(raw, dict) or not isinstance(
-                packet := ast.literal_eval(raw.get("repr", "None")), bytes
-            ):
+            try:
+                packet = (
+                    ast.literal_eval(raw["repr"]) if isinstance(raw, dict) else None
+                )
+            except (KeyError, SyntaxError, ValueError):
+                packet = None
+            if not isinstance(packet, bytes):
                 skipped += 1
+                packets.setdefault(address.upper(), [])
                 continue
             packets.setdefault(address.upper(), []).append(
                 (
@@ -170,7 +176,7 @@ async def scanner_packets(
                     float(ages.get(address, math.inf)),
                 )
             )
-    if skipped and not packets:
+    if skipped and not any(packets.values()):
         err = f"none of {skipped} raw_advertisement_data entries hold bytes"
         raise HaError(err)
     return packets
@@ -250,8 +256,11 @@ async def main(argv: list[str]) -> None:
                 print(state["entity_id"], state["state"], state["last_updated"])
         elif cmd == "raw":
             packets = await scanner_packets(session, headers)
-            if not (found := packets.get(args[0].upper())):
-                sys.exit(f"no scanner has a packet for {args[0].upper()}")
+            address = args[0].upper()
+            if address in packets and not packets[address]:
+                sys.exit(f"diagnostics hold {address} but not as bytes")
+            if not (found := packets.get(address)):
+                sys.exit(f"no scanner has a packet for {address}")
             for source, raw, age in found:
                 when = f"{age:.0f}s ago" if math.isfinite(age) else "age unknown"
                 print(source, when, raw.hex())

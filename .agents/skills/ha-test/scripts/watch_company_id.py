@@ -22,6 +22,9 @@ and the entity states, and prints one line per event:
   RESYNC    the entity agrees again after a MISMATCH
   NOTFOUND  no scanner (or not SOURCE) has a packet for the device
   UNDECODED the packet has no manufacturer data in the expected layout
+  UNPARSED  diagnostics list the device but its entry holds no packet bytes
+  UNSETTLED the packet changed during each of the last 6 polls, so the
+            device has not been compared for 30 s
   STALE     the scanner's last packet for the device is over 60 s old (or has
             no age); the device is not compared until packets resume
   ERROR     a request failed; the watcher keeps going and repeats the line
@@ -57,6 +60,7 @@ from hacli import URL, HaError, Packet, _checked, scanner_packets
 
 MISMATCH_SECONDS = 15
 STALE_SECONDS = 60
+UNSETTLED_POLLS = 6
 POLL_SECONDS = 5
 
 
@@ -98,6 +102,7 @@ class Watcher:
         # address -> (since, reported, reading being waited for)
         self.behind: dict[str, tuple[float, bool, tuple[float, int]]] = {}
         self.status: dict[str, str] = {}
+        self.unsettled: dict[str, int] = {}
 
     def _status(self, now: str, address: str, status: str) -> None:
         """Print ``status`` for ``address`` only when it changes."""
@@ -127,6 +132,9 @@ class Watcher:
         after = await scanner_packets(session, headers)
         now = time.strftime("%H:%M:%S")
         for address, prefix in self.devices.items():
+            if address in after and not after[address]:
+                self._status(now, address, f"UNPARSED {prefix} entry holds no bytes")
+                continue
             if not (found := self._pick(after, address)):
                 where = f" from {self.source}" if self.source else ""
                 self._status(now, address, f"NOTFOUND {prefix} no packet{where}")
@@ -144,6 +152,14 @@ class Watcher:
             self._status(now, address, f"WATCHING {prefix} via {source}{others}")
             self._event(now, address, prefix, decoded, states)
             settled = any(p[:2] == (source, raw) for p in self._pick(before, address))
+            unsettled = 0 if settled else self.unsettled.get(address, 0) + 1
+            self.unsettled[address] = unsettled
+            if unsettled == UNSETTLED_POLLS:
+                print(
+                    f"{now} UNSETTLED {prefix} packet changed during every poll "
+                    f"for {UNSETTLED_POLLS * POLL_SECONDS} s: not compared",
+                    flush=True,
+                )
             self._compare(now, address, prefix, decoded, states, settled)
 
     def _event(
@@ -228,7 +244,13 @@ async def main(scratch: Path, devices: dict[str, str], source: str | None) -> No
                 if last_error:
                     print(f"{time.strftime('%H:%M:%S')} RECOVERED", flush=True)
                     last_error = None
-            except (aiohttp.ClientError, HaError, KeyError, ValueError) as err:
+            except (
+                aiohttp.ClientError,
+                HaError,
+                KeyError,
+                TimeoutError,
+                ValueError,
+            ) as err:
                 # Each new error at once and a repeat every few minutes, so the
                 # log is not flooded but a failing watcher never goes quiet.
                 error = f"{type(err).__name__}: {err}"
