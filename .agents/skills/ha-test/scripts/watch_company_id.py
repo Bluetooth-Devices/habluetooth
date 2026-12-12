@@ -146,7 +146,11 @@ class Watcher:
         """
         before = await scanner_packets(session, headers)
         async with session.get(f"{URL}/api/states") as resp:
-            states = {s["entity_id"]: s["state"] for s in await _checked(resp)}
+            try:
+                states = {s["entity_id"]: s["state"] for s in await _checked(resp)}
+            except (KeyError, TypeError) as exc:
+                err = f"unexpected /api/states reply: {exc!r}"
+                raise HaError(err) from exc
         after = await scanner_packets(session, headers)
         now = time.strftime("%H:%M:%S")
         for address, prefix in self.devices.items():
@@ -207,8 +211,11 @@ class Watcher:
             kind = "UPDATE"  # same company ID, new humidity or battery
         else:
             kind = None
-        self.last[address] = (company_id, payload)
-        seen[company_id] = payload
+        if settled:
+            # An unsettled sample is not recorded, so the same packet gives
+            # its event again, as evidence, once it settles.
+            self.last[address] = (company_id, payload)
+            seen[company_id] = payload
         if kind:
             print(
                 f"{now} {kind} {prefix} id=0x{company_id:04x} "
@@ -266,13 +273,9 @@ async def main(scratch: Path, devices: dict[str, str], source: str | None) -> No
                 if last_error:
                     print(f"{time.strftime('%H:%M:%S')} RECOVERED", flush=True)
                     last_error = None
-            except (
-                aiohttp.ClientError,
-                HaError,
-                KeyError,
-                TimeoutError,
-                ValueError,
-            ) as err:
+            # Only request failures: a bug in the watcher's own logic stops it
+            # with a traceback instead of passing for a Home Assistant outage.
+            except (aiohttp.ClientError, HaError, TimeoutError) as err:
                 # Each new error at once and a repeat every few minutes, so the
                 # log is not flooded but a failing watcher never goes quiet.
                 error = f"{type(err).__name__}: {err}"

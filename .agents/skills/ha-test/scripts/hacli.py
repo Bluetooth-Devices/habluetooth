@@ -42,7 +42,11 @@ async def _checked(resp: aiohttp.ClientResponse) -> Any:
         body = (await resp.text())[:200]
         err = f"{resp.method} {resp.url.path}: {resp.status} {body}"
         raise HaError(err)
-    return await resp.json()
+    try:
+        return await resp.json()
+    except ValueError as exc:  # includes JSONDecodeError
+        err = f"{resp.method} {resp.url.path}: not JSON: {exc}"
+        raise HaError(err) from exc
 
 
 async def _onboard(session: aiohttp.ClientSession, scratch: Path) -> None:
@@ -128,6 +132,14 @@ async def _flow(
 Packet = tuple[str, bytes | None, float]
 
 
+def _age(value: Any) -> float:
+    """Return a packet age in seconds; a missing or odd one counts as stale."""
+    try:
+        return float(value)
+    except (TypeError, ValueError):
+        return math.inf
+
+
 async def scanner_packets(
     session: aiohttp.ClientSession, headers: dict[str, str]
 ) -> dict[str, list[Packet]]:
@@ -154,7 +166,11 @@ async def scanner_packets(
         f"{URL}/api/diagnostics/config_entry/{entries[0]}", headers=headers
     ) as resp:
         diag = await _checked(resp)
-    scanners = diag["data"]["manager"]["scanners"]
+    try:
+        scanners = diag["data"]["manager"]["scanners"]
+    except (KeyError, TypeError) as exc:
+        err = f"diagnostics have no data.manager.scanners: {exc!r}"
+        raise HaError(err) from exc
     if not any("raw_advertisement_data" in scanner for scanner in scanners):
         err = "diagnostics have no raw_advertisement_data for any scanner"
         raise HaError(err)
@@ -177,7 +193,7 @@ async def scanner_packets(
                     scanner.get("source", "?"),
                     packet,
                     # No age is treated as stale, never as fresh.
-                    float(ages.get(address, math.inf)),
+                    _age(ages.get(address)),
                 )
             )
     if skipped and all(p[1] is None for found in packets.values() for p in found):
@@ -266,6 +282,8 @@ async def main(argv: list[str]) -> None:
             for source, raw, age in found:
                 when = f"{age:.0f}s ago" if math.isfinite(age) else "age unknown"
                 print(source, when, raw.hex() if raw is not None else "not bytes")
+            if all(raw is None for _, raw, _ in found):
+                sys.exit(f"no scanner holds packet bytes for {address}")
         else:
             sys.exit(__doc__)
 
