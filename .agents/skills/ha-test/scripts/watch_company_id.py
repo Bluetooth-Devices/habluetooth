@@ -325,10 +325,16 @@ if __name__ == "__main__":
         del argv[i : i + 2]
     if len(argv) < 2:
         sys.exit(__doc__)
+    devices: dict[str, str] = {}
+    for arg in argv[1:]:
+        address, sep, prefix = arg.partition("=")
+        if not sep or not prefix:
+            sys.exit(f"expected ADDRESS=ENTITY_PREFIX, got {arg}")
+        if (address := address.upper()) in devices:
+            sys.exit(f"{address} given twice")
+        devices[address] = prefix
     try:
-        asyncio.run(
-            main(Path(argv[0]), dict(a.split("=", 1) for a in argv[1:]), source)
-        )
+        asyncio.run(main(Path(argv[0]), devices, source))
     except BaseException as err:
         # A background watcher that dies leaves a log that just stops.
         print(f"ERROR watcher stopped: {type(err).__name__}: {err}", flush=True)
