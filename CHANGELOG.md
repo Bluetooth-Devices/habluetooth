@@ -1,5 +1,19 @@
 # Changelog
 
+## v8.0.0 (2026-12-12)
+
+### Bug fixes
+
+
+- Keep merged manufacturer data newest last and bounded ([`2531f61`](https://github.com/Bluetooth-Devices/habluetooth/commit/2531f6162acd7067046cccfe56dae35570b03fa8))
+
+
+### Testing
+
+
+- Benchmark complex advertisements with a realistic number of company ids ([`edea829`](https://github.com/Bluetooth-Devices/habluetooth/commit/edea8299b5d27204a2a23c59afd3d476b9fb3344))
+
+
 ## v7.3.0 (2026-12-10)
 
 ### Features
