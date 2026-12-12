@@ -66,10 +66,11 @@ FLOW_ID ...`; leave the rest (other LAN devices, the local adapter).
 6. **Drive** the case. Natural changes are slow; a person can force them (hold a thermometer in a hand, breathe
    on it, put it down to cool) while a watcher logs every packet against the entities. See
    `reference/recipes/` for the proven flows.
-7. **Control run**: reinstall habluetooth from `main` (`uv pip install --no-cache --reinstall-package habluetooth
-   <main worktree>` into the same venv) or the release the `bluetooth` manifest pins (`uv pip install
-   habluetooth==X.Y.Z`) when it predates the change, restart Home Assistant and repeat the flow. Name the control
-   build in the report.
+7. **Control run**: reinstall habluetooth from `main` with the same cleanup as the PR build (`rm -rf <main
+worktree>/build && uv pip install --no-cache --reinstall-package habluetooth <main worktree>` into the same venv)
+   or the release the `bluetooth` manifest pins (`uv pip install habluetooth==X.Y.Z`) when it predates the change,
+   restart Home Assistant with `--skip-pip-packages habluetooth`, check the running build (rule 4) and repeat the
+   flow. Name the control build in the report.
 8. **Clean up**: stop Home Assistant and the watchers, delete the proxy's entry, and tell the owner the proxy is
    free again.
 9. **Report** as a comment on the PR, never in its description. Every result comment starts with this two-line
@@ -97,9 +98,11 @@ FLOW_ID ...`; leave the rest (other LAN devices, the local adapter).
 - `setup_ha.sh SCRATCH TREE [VERSION]`: venv with Home Assistant, habluetooth from TREE compiled, minimal config.
 - `hacli.py SCRATCH onboard|entries|flows|confirm|esphome|delete|states|raw`: onboarding, config flows, entity
   states and each scanner's last raw packet, over the REST and websocket APIs.
-- `watch_company_id.py SCRATCH ADDRESS=ENTITY_PREFIX ...`: every 5 s, decodes each device's last raw packet
-  (ThermoPro layout) and prints NEW, RETURN, REVISIT, MISMATCH and RESYNC lines against its entities. Run it in the
-  background into a log and follow the log with a filter for those words and `ERROR`.
+- `watch_company_id.py SCRATCH [--source SOURCE] ADDRESS=ENTITY_PREFIX ...`: every 5 s, decodes each device's last
+  raw packet (ThermoPro layout) and prints NEW, RETURN, REVISIT, MISMATCH and RESYNC lines against its entities. It
+  also prints WATCHING (with the scanner used), NOTFOUND and UNDECODED whenever a device's status changes, so a quiet
+  log means the devices are heard and agree; when more than one scanner hears a device, pass the proxy's source.
+  Run it in the background into a log and follow the log with a filter for those words and `ERROR`.
 
 ## When the PR keeps moving
 

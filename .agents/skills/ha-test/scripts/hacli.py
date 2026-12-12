@@ -11,7 +11,8 @@ Usage (run with the Home Assistant venv's python):
   hacli.py SCRATCH states PREFIX             entity states whose id starts with PREFIX
   hacli.py SCRATCH raw ADDRESS               each scanner's last raw packet for ADDRESS
 
-The server is http://127.0.0.1:8123 unless HA_URL is set.
+The server is http://127.0.0.1:8123 unless HA_URL is set. Any failed request
+exits non-zero with Home Assistant's message.
 """
 
 from __future__ import annotations
@@ -29,25 +30,37 @@ import aiohttp
 URL = os.environ.get("HA_URL", "http://127.0.0.1:8123")
 
 
+class HaError(RuntimeError):
+    """A request to Home Assistant failed."""
+
+
+async def _checked(resp: aiohttp.ClientResponse) -> Any:
+    """Return the JSON body of ``resp``, or raise with Home Assistant's message."""
+    if resp.status >= 300:
+        body = (await resp.text())[:200]
+        err = f"{resp.method} {resp.url.path}: {resp.status} {body}"
+        raise HaError(err)
+    return await resp.json()
+
+
 async def _onboard(session: aiohttp.ClientSession, scratch: Path) -> None:
     client_id = f"{URL}/"
-    password = secrets.token_hex(12)
     async with session.post(
         f"{URL}/api/onboarding/users",
         json={
             "client_id": client_id,
             "name": "test",
             "username": "test",
-            "password": password,
+            "password": secrets.token_hex(12),
             "language": "en",
         },
     ) as resp:
-        code = (await resp.json())["auth_code"]
+        code = (await _checked(resp))["auth_code"]
     async with session.post(
         f"{URL}/auth/token",
         data={"grant_type": "authorization_code", "code": code, "client_id": client_id},
     ) as resp:
-        token = (await resp.json())["access_token"]
+        token = (await _checked(resp))["access_token"]
     headers = {"Authorization": f"Bearer {token}"}
     # The access token above expires after 30 minutes; a watcher outlives it.
     long_lived = await _ws(
@@ -59,26 +72,37 @@ async def _onboard(session: aiohttp.ClientSession, scratch: Path) -> None:
             "lifespan": 30,
         },
     )
-    (scratch / "token").write_text(str(long_lived))
-    for step in ("core_config", "analytics"):
-        await session.post(f"{URL}/api/onboarding/{step}", headers=headers, json={})
-    await session.post(
-        f"{URL}/api/onboarding/integration",
-        headers=headers,
-        json={"client_id": client_id, "redirect_uri": f"{client_id}?auth_callback=1"},
-    )
+    if not isinstance(long_lived, str) or not long_lived:
+        err = f"no long-lived token: {long_lived!r}"
+        raise HaError(err)
+    (scratch / "token").write_text(long_lived)
+    for step, body in (
+        ("core_config", {}),
+        ("analytics", {}),
+        ("integration", {"client_id": client_id, "redirect_uri": f"{client_id}?x=1"}),
+    ):
+        async with session.post(
+            f"{URL}/api/onboarding/{step}", headers=headers, json=body
+        ) as resp:
+            await _checked(resp)
     print("onboarded; token in", scratch / "token")
 
 
 async def _ws(session: aiohttp.ClientSession, token: str, msg: dict[str, Any]) -> Any:
+    """Send one websocket command and return its result, or raise on failure."""
     async with session.ws_connect(f"{URL}/api/websocket") as ws:
         await ws.receive_json()
         await ws.send_json({"type": "auth", "access_token": token})
-        await ws.receive_json()
+        if (auth := await ws.receive_json()).get("type") != "auth_ok":
+            err = f"websocket auth failed: {auth.get('message')}"
+            raise HaError(err)
         await ws.send_json({"id": 1, **msg})
         while True:
             reply = await ws.receive_json()
             if reply.get("id") == 1:
+                if not reply.get("success"):
+                    err = f"{msg['type']} failed: {reply.get('error')}"
+                    raise HaError(err)
                 return reply.get("result")
 
 
@@ -91,7 +115,44 @@ async def _flow(
     async with session.post(
         f"{URL}/api/config/config_entries/flow/{flow_id}", headers=headers, json=data
     ) as resp:
-        return await resp.json()
+        result: dict[str, Any] = await _checked(resp)
+    return result
+
+
+async def scanner_raw(
+    session: aiohttp.ClientSession, headers: dict[str, str], address: str
+) -> list[tuple[str, bytes]]:
+    """
+    Return each scanner's last raw packet for ``address``, from diagnostics.
+
+    Raises ``HaError`` when there is no Bluetooth entry or diagnostics have no
+    raw packets at all, so an empty result means no scanner heard the device.
+    """
+    address = address.upper()
+    async with session.get(
+        f"{URL}/api/config/config_entries/entry", headers=headers
+    ) as resp:
+        entries = [
+            e["entry_id"] for e in await _checked(resp) if e["domain"] == "bluetooth"
+        ]
+    if not entries:
+        err = "no bluetooth config entry: add a proxy first"
+        raise HaError(err)
+    # Every Bluetooth entry's diagnostics list all scanners; one is enough.
+    async with session.get(
+        f"{URL}/api/diagnostics/config_entry/{entries[0]}", headers=headers
+    ) as resp:
+        diag = await _checked(resp)
+    scanners = diag["data"]["manager"]["scanners"]
+    if not any("raw_advertisement_data" in scanner for scanner in scanners):
+        err = "diagnostics have no raw_advertisement_data for any scanner"
+        raise HaError(err)
+    found = []
+    for scanner in scanners:
+        raw = scanner.get("raw_advertisement_data", {}).get(address)
+        if isinstance(raw, dict):
+            found.append((scanner.get("source", "?"), ast.literal_eval(raw["repr"])))
+    return found
 
 
 async def main(argv: list[str]) -> None:
@@ -106,7 +167,7 @@ async def main(argv: list[str]) -> None:
             async with session.get(
                 f"{URL}/api/config/config_entries/entry", headers=headers
             ) as resp:
-                for entry in await resp.json():
+                for entry in await _checked(resp):
                     print(
                         entry["entry_id"],
                         entry["domain"],
@@ -122,19 +183,16 @@ async def main(argv: list[str]) -> None:
         elif cmd == "confirm":
             for flow_id in args:
                 result = await _flow(session, headers, flow_id, {})
-                print(
-                    flow_id,
-                    result.get("type"),
-                    result.get("title"),
-                    result.get("errors"),
-                )
+                print(flow_id, result.get("type"), result.get("title"))
+                if result.get("type") != "create_entry":
+                    print("  not created:", result.get("errors") or result)
         elif cmd == "esphome":
             async with session.post(
                 f"{URL}/api/config/config_entries/flow",
                 headers=headers,
                 json={"handler": "esphome"},
             ) as resp:
-                flow_id = (await resp.json())["flow_id"]
+                flow_id = (await _checked(resp))["flow_id"]
             result = await _flow(
                 session, headers, flow_id, {"host": args[0], "port": 6053}
             )
@@ -147,45 +205,26 @@ async def main(argv: list[str]) -> None:
             async with session.delete(
                 f"{URL}/api/config/config_entries/entry/{args[0]}", headers=headers
             ) as resp:
-                print(await resp.text())
+                print(await _checked(resp))
         elif cmd == "states":
             async with session.get(f"{URL}/api/states", headers=headers) as resp:
-                for state in await resp.json():
+                for state in await _checked(resp):
                     if state["entity_id"].startswith(args[0]):
                         print(state["entity_id"], state["state"], state["last_updated"])
         elif cmd == "raw":
-            for scanner, raw in await scanner_raw(session, headers, args[0]):
+            found = await scanner_raw(session, headers, args[0])
+            if not found:
+                print("no scanner has a packet for", args[0].upper())
+            for scanner, raw in found:
                 print(scanner, raw.hex())
         else:
             sys.exit(__doc__)
 
 
-async def scanner_raw(
-    session: aiohttp.ClientSession, headers: dict[str, str], address: str
-) -> list[tuple[str, bytes]]:
-    """Return each scanner's last raw packet for ``address``, from diagnostics."""
-    async with session.get(
-        f"{URL}/api/config/config_entries/entry", headers=headers
-    ) as resp:
-        entries = [
-            e["entry_id"] for e in await resp.json() if e["domain"] == "bluetooth"
-        ]
-    found = []
-    for entry_id in entries[:1]:
-        async with session.get(
-            f"{URL}/api/diagnostics/config_entry/{entry_id}", headers=headers
-        ) as resp:
-            diag = await resp.json()
-        for scanner in diag["data"]["manager"]["scanners"]:
-            raw = scanner.get("raw_advertisement_data", {}).get(address)
-            if isinstance(raw, dict):
-                found.append(
-                    (scanner.get("source", "?"), ast.literal_eval(raw["repr"]))
-                )
-    return found
-
-
 if __name__ == "__main__":
     if len(sys.argv) < 3:
         sys.exit(__doc__)
-    asyncio.run(main(sys.argv))
+    try:
+        asyncio.run(main(sys.argv))
+    except HaError as err:
+        sys.exit(f"error: {err}")
