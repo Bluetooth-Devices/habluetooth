@@ -47,8 +47,8 @@ in the WATCHING line when more than one hears a device; pass the proxy's source
 
 The decoder is ThermoPro's (TP35x, TP359, TP393): temperature is the signed
 little-endian int16 at bytes 1-2 of company ID + payload, in tenths of a
-degree, and humidity is byte 3. ENTITY_PREFIX is e.g. sensor.tp393_9376, so
-sensor.tp393_9376_temperature and _humidity are compared.
+degree, and humidity is byte 3. ENTITY_PREFIX is e.g. sensor.tp393_xxxx, so
+sensor.tp393_xxxx_temperature and _humidity are compared.
 """
 
 from __future__ import annotations
