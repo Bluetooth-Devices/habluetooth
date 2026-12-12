@@ -22,8 +22,11 @@ and the entity states, and prints one line per event:
   RESYNC    the entity agrees again after a MISMATCH
   NOTFOUND  no scanner (or not SOURCE) has a packet for the device
   UNDECODED the packet has no manufacturer data in the expected layout
-  STALE     the scanner's last packet for the device is over 60 s old
-  ERROR     a request failed; the watcher keeps going
+  STALE     the scanner's last packet for the device is over 60 s old (or has
+            no age); the device is not compared until packets resume
+  ERROR     a request failed; the watcher keeps going and repeats the line
+            every 5 minutes while it keeps failing
+  RECOVERED a poll succeeded after an ERROR
 
 WATCHING, NOTFOUND, UNDECODED and STALE print when they change, so a quiet log
 means the devices are heard and agree. Packets are read before and after the
@@ -133,14 +136,14 @@ class Watcher:
                 self._status(now, address, f"UNDECODED {prefix} {raw.hex()}")
                 continue
             if age > STALE_SECONDS:
-                self._status(now, address, f"STALE {prefix} last packet over 60 s ago")
-            else:
-                others = (
-                    "" if len(found) == 1 or self.source else f" (+{len(found) - 1})"
-                )
-                self._status(now, address, f"WATCHING {prefix} via {source}{others}")
+                # A reception gap, not a merge bug: the entity may be unavailable.
+                self._status(now, address, f"STALE {prefix} no packet for over 60 s")
+                self.behind.pop(address, None)
+                continue
+            others = "" if len(found) == 1 or self.source else f" (+{len(found) - 1})"
+            self._status(now, address, f"WATCHING {prefix} via {source}{others}")
             self._event(now, address, prefix, decoded, states)
-            settled = any(p[1] == raw for p in self._pick(before, address))
+            settled = any(p[:2] == (source, raw) for p in self._pick(before, address))
             self._compare(now, address, prefix, decoded, states, settled)
 
     def _event(
@@ -217,17 +220,23 @@ class Watcher:
 async def main(scratch: Path, devices: dict[str, str], source: str | None) -> None:
     headers = {"Authorization": f"Bearer {(scratch / 'token').read_text().strip()}"}
     watcher = Watcher(devices, source)
-    last_error = None
+    last_error, last_printed = None, 0.0
     async with aiohttp.ClientSession(headers=headers) as session:
         while True:
             try:
                 await watcher.poll(session, headers)
-                last_error = None
+                if last_error:
+                    print(f"{time.strftime('%H:%M:%S')} RECOVERED", flush=True)
+                    last_error = None
             except (aiohttp.ClientError, HaError, KeyError, ValueError) as err:
-                # Once per distinct error, so a monitor on the log is not flooded.
-                if (error := f"{type(err).__name__}: {err}") != last_error:
-                    print(f"ERROR {error}", flush=True)
-                    last_error = error
+                # Each new error at once and a repeat every few minutes, so the
+                # log is not flooded but a failing watcher never goes quiet.
+                error = f"{type(err).__name__}: {err}"
+                if error != last_error or time.monotonic() - last_printed > 300:
+                    print(f"{time.strftime('%H:%M:%S')} ERROR {error}", flush=True)
+                    last_error, last_printed = error, time.monotonic()
+                # Print each device's status again once polls succeed.
+                watcher.status.clear()
             await asyncio.sleep(POLL_SECONDS)
 
 

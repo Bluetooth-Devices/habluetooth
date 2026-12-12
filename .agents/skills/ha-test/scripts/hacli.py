@@ -20,6 +20,7 @@ from __future__ import annotations
 
 import ast
 import asyncio
+import math
 import os
 import secrets
 import sys
@@ -152,17 +153,26 @@ async def scanner_packets(
         err = "diagnostics have no raw_advertisement_data for any scanner"
         raise HaError(err)
     packets: dict[str, list[Packet]] = {}
+    skipped = 0
     for scanner in scanners:
         ages = scanner.get("time_since_last_device_detection", {})
         for address, raw in scanner.get("raw_advertisement_data", {}).items():
-            if isinstance(raw, dict):
-                packets.setdefault(address.upper(), []).append(
-                    (
-                        scanner.get("source", "?"),
-                        ast.literal_eval(raw["repr"]),
-                        float(ages.get(address, 0.0)),
-                    )
+            if not isinstance(raw, dict) or not isinstance(
+                packet := ast.literal_eval(raw.get("repr", "None")), bytes
+            ):
+                skipped += 1
+                continue
+            packets.setdefault(address.upper(), []).append(
+                (
+                    scanner.get("source", "?"),
+                    packet,
+                    # No age is treated as stale, never as fresh.
+                    float(ages.get(address, math.inf)),
                 )
+            )
+    if skipped and not packets:
+        err = f"none of {skipped} raw_advertisement_data entries hold bytes"
+        raise HaError(err)
     return packets
 
 
@@ -243,7 +253,8 @@ async def main(argv: list[str]) -> None:
             if not (found := packets.get(args[0].upper())):
                 sys.exit(f"no scanner has a packet for {args[0].upper()}")
             for source, raw, age in found:
-                print(source, f"{age:.0f}s ago", raw.hex())
+                when = f"{age:.0f}s ago" if math.isfinite(age) else "age unknown"
+                print(source, when, raw.hex())
         else:
             sys.exit(__doc__)
 
