@@ -51,10 +51,9 @@ from . import (
     patch_bluetooth_time,
     utcnow,
 )
+from .channels.mgmt_helpers import device_found_frame, feed
 from .conftest import FakeBluetoothAdapters, MockBluetoothManagerWithCallbacks
 
-DEVICE_FOUND = 0x0012
-ADV_MONITOR_DEVICE_FOUND = 0x002F
 IS_WINDOWS = 'os.name == "nt"'
 IS_POSIX = 'os.name == "posix"'
 NOT_POSIX = 'os.name != "posix"'
@@ -1119,8 +1118,7 @@ async def test_scanner_with_bluez_mgmt_side_channel(mock_btmgmt_socket: Mock) ->
 
         # Mock the protocol setup
         mock_protocol = Mock(spec=BluetoothMGMTProtocol)
-        mock_transport = Mock()
-        mock_protocol.transport = mock_transport
+        mock_protocol.connected = True
 
         async def mock_setup():
             mgmt_ctl.protocol = mock_protocol
@@ -1293,22 +1291,10 @@ async def test_bluez_mgmt_protocol_data_flow(mock_btmgmt_socket: Mock) -> None:
             timeout=5.0, scanners=manager._side_channel_scanners
         )
 
-        # We'll capture the protocol when it's created
-        captured_protocol: BluetoothMGMTProtocol | None = None
-
-        async def mock_create_connection(sock, protocol_factory, *args, **kwargs):
-            nonlocal captured_protocol
-            captured_protocol = protocol_factory()
-            mock_transport = Mock()
-            captured_protocol.connection_made(mock_transport)
-            return mock_transport, captured_protocol
-
-        with patch.object(
-            asyncio.get_running_loop(),
-            "_create_connection_transport",
-            mock_create_connection,
-        ):
+        # The mock socket has no real fd, so keep its reader off the real loop.
+        with patch.object(asyncio.get_running_loop(), "add_reader"):
             await mgmt_ctl.setup()
+        captured_protocol = mgmt_ctl.protocol
 
         # Set mgmt controller on manager
         manager._mgmt_ctl = mgmt_ctl
@@ -1342,27 +1328,8 @@ async def test_bluez_mgmt_protocol_data_flow(mock_btmgmt_socket: Mock) -> None:
         assert mgmt_ctl.scanners[1] is scanner1
 
         # Test DEVICE_FOUND event for hci0
-        test_address = b"\x11\x22\x33\x44\x55\x66"
-        rssi_byte = b"\xc4"  # -60 in signed byte
-        event_data = (
-            test_address
-            + b"\x01"  # address_type
-            + rssi_byte
-            + b"\x06\x00\x00\x00"  # flags
-            + b"\x03\x00"  # data_len
-            + b"\x02\x01\x06"  # minimal adv data
-        )
-
-        packet = (
-            DEVICE_FOUND.to_bytes(2, "little")
-            + b"\x00\x00"  # controller_idx 0 (hci0)
-            + len(event_data).to_bytes(2, "little")
-            + event_data
-        )
-
-        # Feed packet to protocol
         assert captured_protocol is not None
-        captured_protocol.data_received(packet)
+        feed(captured_protocol, device_found_frame("66:55:44:33:22:11", -60))
 
         # Verify device discovered on scanner0 only
         assert len(scanner0._previous_service_info) == 1
@@ -1370,28 +1337,16 @@ async def test_bluez_mgmt_protocol_data_flow(mock_btmgmt_socket: Mock) -> None:
         assert len(scanner1._previous_service_info) == 0
 
         # Test ADV_MONITOR_DEVICE_FOUND event for hci1
-        test_address2 = b"\xaa\xbb\xcc\xdd\xee\x02"
-        monitor_handle = b"\x01\x00"
-        rssi_byte2 = b"\xba"  # -70 in signed byte
-        event_data2 = (
-            monitor_handle
-            + test_address2
-            + b"\x02"  # address_type (random)
-            + rssi_byte2
-            + b"\x06\x00\x00\x00"  # flags
-            + b"\x03\x00"  # data_len
-            + b"\x02\x01\x06"  # minimal adv data
+        feed(
+            captured_protocol,
+            device_found_frame(
+                "02:EE:DD:CC:BB:AA",
+                -70,
+                controller_idx=1,
+                address_type=2,
+                monitor_handle=1,
+            ),
         )
-
-        packet2 = (
-            ADV_MONITOR_DEVICE_FOUND.to_bytes(2, "little")
-            + b"\x01\x00"  # controller_idx 1 (hci1)
-            + len(event_data2).to_bytes(2, "little")
-            + event_data2
-        )
-
-        assert captured_protocol is not None
-        captured_protocol.data_received(packet2)
 
         # Verify device discovered on scanner1 only
         assert len(scanner0._previous_service_info) == 1  # Still just the first device
@@ -3043,20 +2998,20 @@ async def test_describe_side_channel_state_protocol_down() -> None:
 
 
 @pytest.mark.asyncio
-async def test_describe_side_channel_state_transport_closed() -> None:
-    """Scanner is registered, protocol exists, but the transport is gone."""
+async def test_describe_side_channel_state_socket_closed() -> None:
+    """Scanner is registered, protocol exists, but its socket is closed."""
     manager = get_manager()
     manager.has_advertising_side_channel = True
     ha_scanner = HaScanner(BluetoothScanningMode.PASSIVE, "hci0", "AA:BB:CC:DD:EE:07")
     manager._side_channel_scanners[0] = ha_scanner
     mgmt_ctl = Mock()
     mgmt_ctl.protocol = Mock(spec=BluetoothMGMTProtocol)
-    mgmt_ctl.protocol.transport = None
+    mgmt_ctl.protocol.connected = False
     manager._mgmt_ctl = mgmt_ctl
     try:
         assert (
             ha_scanner._describe_side_channel_state()
-            == "MGMT side channel registered at hci0 but transport closed"
+            == "MGMT side channel registered at hci0 but socket closed"
         )
     finally:
         manager._side_channel_scanners.clear()
@@ -3065,14 +3020,14 @@ async def test_describe_side_channel_state_transport_closed() -> None:
 
 @pytest.mark.asyncio
 async def test_describe_side_channel_state_feeding() -> None:
-    """Happy path: scanner registered, protocol and transport both live."""
+    """Happy path: scanner registered and its protocol reading the socket."""
     manager = get_manager()
     manager.has_advertising_side_channel = True
     ha_scanner = HaScanner(BluetoothScanningMode.PASSIVE, "hci0", "AA:BB:CC:DD:EE:08")
     manager._side_channel_scanners[0] = ha_scanner
     mgmt_ctl = Mock()
     mgmt_ctl.protocol = Mock(spec=BluetoothMGMTProtocol)
-    mgmt_ctl.protocol.transport = Mock()
+    mgmt_ctl.protocol.connected = True
     manager._mgmt_ctl = mgmt_ctl
     try:
         assert (

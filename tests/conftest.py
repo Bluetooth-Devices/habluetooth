@@ -1,4 +1,5 @@
-from collections.abc import AsyncGenerator, Generator, Iterable
+import socket
+from collections.abc import AsyncGenerator, Callable, Generator, Iterable
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
@@ -293,3 +294,22 @@ async def async_mock_manager_with_scanner_callbacks() -> AsyncGenerator[
     finally:
         # Restore the original manager
         set_manager(original_manager)
+
+
+@pytest.fixture
+def dgram_pair() -> Generator[
+    Callable[[], tuple[socket.socket, socket.socket]], None, None
+]:
+    """Return a factory of AF_UNIX datagram socket pairs, all closed on teardown."""
+    made: list[socket.socket] = []
+
+    def _make() -> tuple[socket.socket, socket.socket]:
+        ours, peer = socket.socketpair(socket.AF_UNIX, socket.SOCK_DGRAM)
+        made.extend((ours, peer))
+        return ours, peer
+
+    try:
+        yield _make
+    finally:
+        for sock in made:
+            sock.close()
