@@ -12,6 +12,7 @@ from functools import partial
 from typing import TYPE_CHECKING, Any, Final, Literal, NoReturn, Self, overload
 
 from bleak import BleakClient, BleakError, normalize_uuid_str
+from bleak.backends import BleakBackend
 from bleak.backends.client import BaseBleakClient, get_platform_client_backend_type
 from bleak.backends.device import BLEDevice
 from bleak_retry_connector import (
@@ -53,7 +54,6 @@ def _get_device_address_type(device: BLEDevice) -> int:
 if TYPE_CHECKING:
     from collections.abc import AsyncGenerator, Callable
 
-    from bleak.backends import BleakBackend
     from bleak.backends.scanner import (
         AdvertisementData,
         AdvertisementDataCallback,
@@ -337,6 +337,9 @@ class HaBleakClientWrapper(BleakClient):
         # we skip super().__init__() it is never set. The real backend is not
         # chosen until connect(), so seed with "" and update there.
         self._backend_id: BleakBackend | str = ""
+        # The backend a disconnect() call is tearing down, so its own
+        # disconnected callback does not schedule a second teardown.
+        self._disconnecting_backend: BaseBleakClient | None = None
 
     @property
     def is_connected(self) -> bool:
@@ -425,8 +428,53 @@ class HaBleakClientWrapper(BleakClient):
         To make this work we need to wrap the callback in a partial
         that passes the BleakClientWrapper instance as the first
         argument.
+
+        A local BlueZ backend also gets its D-Bus connection released
+        when the device drops, see _on_bluez_disconnected.
         """
+        if (
+            backend := self._backend
+        ) is not None and self._backend_id == BleakBackend.BLUEZ_DBUS:
+            return partial(self._on_bluez_disconnected, backend, callback)
         return None if callback is None else partial(callback, self)
+
+    def _on_bluez_disconnected(
+        self,
+        backend: BaseBleakClient,
+        callback: Callable[[BleakClient], None] | None,
+    ) -> None:
+        """
+        Release the D-Bus connection of a BlueZ backend whose device dropped.
+
+        Since hbldh/bleak#1923 the BlueZ backend only closes its private
+        D-Bus connection in disconnect(). Callers like bleak-retry-connector
+        make a new client on every reconnect and never disconnect the one
+        that dropped, so each drop would leak a system bus connection along
+        with the notify sessions BlueZ keeps for it, and every leaked
+        session delivers each notification again after the next reconnect.
+        """
+        if backend is not self._disconnecting_backend:
+            self.__manager._async_add_background_task(
+                self._async_release_bluez_bus(backend),
+                f"{self.__address} release D-Bus connection",
+            )
+        if callback is not None:
+            callback(self)
+
+    async def _async_release_bluez_bus(self, backend: BaseBleakClient) -> None:
+        """Close the D-Bus connection of a backend whose device is gone."""
+        try:
+            # With the device gone this skips the D-Bus Disconnect call and
+            # only closes the bus.
+            await backend.disconnect()
+        except Exception:  # pylint: disable=broad-except
+            # A call still in flight on the dead bus fails with EOFError;
+            # nothing is left to tear down either way.
+            _LOGGER.debug(
+                "%s: error releasing the D-Bus connection",
+                self.__address,
+                exc_info=True,
+            )
 
     async def connect(self, **kwargs: Any) -> None:  # noqa: C901
         """Connect to the specified GATT server."""
@@ -466,6 +514,12 @@ class HaBleakClientWrapper(BleakClient):
             timeout=self.__timeout,
             bluez={},
         )
+        if self._backend_id == BleakBackend.BLUEZ_DBUS:
+            # The callback above was made before the backend existed; bind it
+            # to this backend so a drop releases this backend's D-Bus bus.
+            self._backend.set_disconnected_callback(
+                self._make_disconnected_callback(self.__disconnected_callback)
+            )
         description = ""
         rssi = None
         if debug_logging:
@@ -814,11 +868,15 @@ class HaBleakClientWrapper(BleakClient):
             # earlier failed teardown.
             self._untrack()
             return
+        self._disconnecting_backend = backend = self._backend
         try:
-            await self._backend.disconnect()
+            await backend.disconnect()
         except BaseException:
             # A raise may leave the link up; keep the client tracked then so
             # scanner unregister can still tear it down.
             self._untrack_if_down()
             raise
+        finally:
+            if self._disconnecting_backend is backend:
+                self._disconnecting_backend = None
         self._untrack()
