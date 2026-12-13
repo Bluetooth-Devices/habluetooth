@@ -32,6 +32,7 @@ from habluetooth.const import (
     CONNECTABLE_FALLBACK_MAXIMUM_STALE_ADVERTISEMENT_SECONDS,
     FALLBACK_MAXIMUM_STALE_ADVERTISEMENT_SECONDS,
     MAX_MERGED_MANUFACTURER_IDS,
+    MERGED_ADVERTISEMENT_DATA_ROTATE_SECONDS,
     SCANNER_WATCHDOG_INTERVAL,
     SCANNER_WATCHDOG_TIMEOUT,
 )
@@ -1779,3 +1780,193 @@ async def test_new_owner_with_other_order_not_dispatched() -> None:
         # The stronger scanner caught the same readings in another order.
         _inject(strong, {0x0A: b"\x01", 0x0B: b"\x01"}, rssi=-40)
         assert len(discovered) == 3
+
+
+def _raw_packet(
+    uuids: tuple[int, ...] = (),
+    service_data: dict[int, bytes] | None = None,
+    manufacturer_data: dict[int, bytes] | None = None,
+) -> bytes:
+    """Build a raw advertisement from 16-bit UUIDs, service data and company IDs."""
+    adv = b"\x02\x01\x06"
+    for uuid in uuids:
+        adv += b"\x03\x03" + uuid.to_bytes(2, "little")
+    for uuid, value in (service_data or {}).items():
+        adv += bytes((len(value) + 3, 0x16)) + uuid.to_bytes(2, "little") + value
+    for company_id, value in (manufacturer_data or {}).items():
+        adv += bytes((len(value) + 3, 0xFF)) + company_id.to_bytes(2, "little") + value
+    return adv
+
+
+def _uuid16(uuid: int) -> str:
+    return f"0000{uuid:04x}-0000-1000-8000-00805f9b34fb"
+
+
+def _send(scanner: FakeScanner, raw: bytes) -> None:
+    scanner.inject_raw_advertisement(_ROTATING_ADDRESS, -60, raw)
+
+
+def _merged_keys(scanner: FakeScanner) -> tuple[set[str], set[str], set[int]]:
+    info = scanner._previous_service_info[_ROTATING_ADDRESS]
+    return (
+        set(info.service_uuids),
+        set(info.service_data),
+        set(info.manufacturer_data),
+    )
+
+
+def _rotate(scanner: FakeScanner) -> None:
+    """Run the periodic sweep as if a rotation interval had passed."""
+    scanner._last_merge_rotation -= MERGED_ADVERTISEMENT_DATA_ROTATE_SECONDS
+    scanner._async_expire_devices()
+
+
+_CLEAN_PACKET = _raw_packet((0xFFF0,), manufacturer_data={0x0A: b"\x01"})
+_CORRUPT_PACKET = _raw_packet(
+    (0xFFF0, 0x1234), {0xFE95: b"\x71"}, {0x0A: b"\x01", 0x05A7: b"\x06"}
+)
+_CLEAN_KEYS: tuple[set[str], set[str], set[int]] = ({_uuid16(0xFFF0)}, set(), {0x0A})
+_CORRUPT_KEYS = (
+    {_uuid16(0xFFF0), _uuid16(0x1234)},
+    {_uuid16(0xFE95)},
+    {0x0A, 0x05A7},
+)
+
+
+@pytest.mark.usefixtures("enable_bluetooth")
+@pytest.mark.asyncio
+async def test_rotation_drops_keys_a_raw_device_stopped_sending() -> None:
+    """One corrupt frame no longer stays merged forever (#645)."""
+    with _registered_scanner() as scanner:
+        _send(scanner, _CLEAN_PACKET)
+        _send(scanner, _CORRUPT_PACKET)
+        for _ in range(3):
+            _send(scanner, _CLEAN_PACKET)
+        assert _merged_keys(scanner) == _CORRUPT_KEYS
+        # The sweep only rotates once the interval has passed.
+        scanner._async_expire_devices()
+        assert scanner._fresh_advertisement_data == {}
+        # The corrupt frame was seen during this interval, so it is kept once.
+        _rotate(scanner)
+        assert _merged_keys(scanner) == _CORRUPT_KEYS
+        _rotate(scanner)
+        assert _merged_keys(scanner) == _CLEAN_KEYS
+        assert scanner._fresh_advertisement_data == {}
+        # The raw bytes still match, so the next packet takes the fast path.
+        info = scanner._previous_service_info[_ROTATING_ADDRESS]
+        _send(scanner, _CLEAN_PACKET)
+        assert (
+            scanner._previous_service_info[_ROTATING_ADDRESS].service_uuids
+            is info.service_uuids
+        )
+
+
+@pytest.mark.usefixtures("enable_bluetooth")
+@pytest.mark.asyncio
+async def test_rotation_keeps_keys_sent_in_every_interval() -> None:
+    """A device that spreads its keys over several packets keeps all of them."""
+    first = _raw_packet((0xFFF0,), {0xFE95: b"\x01"})
+    second = _raw_packet((0xFFF1,), manufacturer_data={0x0B: b"\x02"})
+    expected = ({_uuid16(0xFFF0), _uuid16(0xFFF1)}, {_uuid16(0xFE95)}, {0x0B})
+    with _registered_scanner() as scanner:
+        for _ in range(4):
+            _send(scanner, first)
+            _send(scanner, second)
+            assert _merged_keys(scanner) == expected
+            _rotate(scanner)
+            assert _merged_keys(scanner) == expected
+            # The last packet lacks some keys, so they are tracked again.
+            assert _ROTATING_ADDRESS in scanner._fresh_advertisement_data
+
+
+@pytest.mark.usefixtures("enable_bluetooth")
+@pytest.mark.asyncio
+async def test_rotated_data_reaches_the_manager() -> None:
+    """The next packet after a rotation carries the trimmed data to callbacks."""
+    manager = get_manager()
+    discovered: list[Any] = []
+    with (
+        _registered_scanner() as scanner,
+        patch.object(manager, "_subclass_discover_info", discovered.append),
+    ):
+        _send(scanner, _CORRUPT_PACKET)
+        _send(scanner, _CLEAN_PACKET)
+        _rotate(scanner)
+        _rotate(scanner)
+        count = len(discovered)
+        _send(scanner, _CLEAN_PACKET)
+        assert len(discovered) == count + 1
+        assert set(discovered[-1].service_uuids) == {_uuid16(0xFFF0)}
+        assert set(discovered[-1].manufacturer_data) == {0x0A}
+        assert discovered[-1].service_data == {}
+
+
+@pytest.mark.usefixtures("enable_bluetooth")
+@pytest.mark.asyncio
+async def test_rotation_leaves_scanners_without_raw_data_alone() -> None:
+    """Scanners that send parsed fields keep plain merging."""
+    with _registered_scanner() as scanner:
+        _inject(scanner, {0x0A: b"\x01"})
+        _inject(scanner, {0x0B: b"\x01"})
+        _rotate(scanner)
+        _rotate(scanner)
+        assert set(_merged(scanner)) == {0x0A, 0x0B}
+        assert scanner._fresh_advertisement_data == {}
+
+
+@pytest.mark.parametrize(
+    "saved_raw", [_CLEAN_PACKET, b"\x02\x01\x06"], ids=["same_raw", "other_raw"]
+)
+@pytest.mark.usefixtures("enable_bluetooth")
+@pytest.mark.asyncio
+async def test_rotation_drops_restored_junk(saved_raw: bytes) -> None:
+    """Junk saved before the fix is dropped, even if every packet repeats the raw."""
+    history = DiscoveredDeviceAdvertisementData(
+        connectable=False,
+        expire_seconds=FALLBACK_MAXIMUM_STALE_ADVERTISEMENT_SECONDS,
+        discovered_device_advertisement_datas={
+            _ROTATING_ADDRESS: (
+                _ROTATING_DEVICE,
+                generate_advertisement_data(
+                    service_uuids=[_uuid16(i) for i in range(1, 50)],
+                    manufacturer_data={0x0A: b"\x01", 0x2E28: b"\x00"},
+                ),
+            )
+        },
+        discovered_device_timestamps={_ROTATING_ADDRESS: monotonic_time_coarse()},
+        discovered_device_raw={_ROTATING_ADDRESS: saved_raw},
+    )
+    with _registered_scanner() as scanner:
+        scanner.restore_discovered_devices(history)
+        _send(scanner, _CLEAN_PACKET)
+        _rotate(scanner)
+        _send(scanner, _CLEAN_PACKET)
+        _rotate(scanner)
+        assert _merged_keys(scanner) == ({_uuid16(0xFFF0)}, set(), {0x0A})
+
+
+@pytest.mark.usefixtures("enable_bluetooth")
+@pytest.mark.asyncio
+async def test_expired_and_cleared_devices_drop_fresh_data() -> None:
+    """Expiring a device or clearing its merge history forgets its fresh data."""
+    with _registered_scanner() as scanner:
+        _send(scanner, _CORRUPT_PACKET)
+        _send(scanner, _CLEAN_PACKET)
+        _rotate(scanner)
+        assert _ROTATING_ADDRESS in scanner._fresh_advertisement_data
+        scanner._clear_advertisement_merge_history(_ROTATING_ADDRESS)
+        assert _ROTATING_ADDRESS not in scanner._fresh_advertisement_data
+        # A cleared record has no raw bytes, so a rotation leaves it alone.
+        _rotate(scanner)
+        assert _merged_keys(scanner) == (set(), set(), set())
+        _send(scanner, _CORRUPT_PACKET)
+        _send(scanner, _CLEAN_PACKET)
+        _rotate(scanner)
+        assert _ROTATING_ADDRESS in scanner._fresh_advertisement_data
+        with patch(
+            "habluetooth.base_scanner.monotonic_time_coarse",
+            return_value=monotonic_time_coarse() + scanner._expire_seconds + 1,
+        ):
+            scanner._async_expire_devices()
+        assert _ROTATING_ADDRESS not in scanner._previous_service_info
+        assert _ROTATING_ADDRESS not in scanner._fresh_advertisement_data

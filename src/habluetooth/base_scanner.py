@@ -19,6 +19,7 @@ from .const import (
     CALLBACK_TYPE,
     CONNECTABLE_FALLBACK_MAXIMUM_STALE_ADVERTISEMENT_SECONDS,
     MAX_MERGED_MANUFACTURER_IDS,
+    MERGED_ADVERTISEMENT_DATA_ROTATE_SECONDS,
     SCANNER_WATCHDOG_INTERVAL,
     SCANNER_WATCHDOG_TIMEOUT,
 )
@@ -97,9 +98,9 @@ def _merge_manufacturer_data(
     is not reordered: no device puts its reading in the UUID.
 
     Returns ``prev`` itself when the packet already is its newest tail, so an
-    unchanged device keeps the same object.
+    unchanged device keeps the same object, as does a packet without any.
     """
-    if _is_newest_tail(prev, new):
+    if not new or new is prev or _is_newest_tail(prev, new):
         return prev
     merged = prev.copy()
     for id_, value in new.items():
@@ -111,6 +112,25 @@ def _merge_manufacturer_data(
             break
         del merged[oldest]
     return merged
+
+
+def _merge_service_uuids(prev: list[_str], new: list[_str]) -> list[_str]:
+    """Merge service UUIDs like BlueZ does."""
+    if not new or new is prev or new == prev:
+        return prev
+    return list({*new, *prev})
+
+
+def _merge_service_data(
+    prev: dict[_str, bytes], new: dict[_str, bytes]
+) -> dict[_str, bytes]:
+    """Merge service data like BlueZ does; return ``prev`` if nothing changed."""
+    if not new or new is prev:
+        return prev
+    for uuid, sub_value in new.items():
+        if (super_value := prev.get(uuid)) is None or super_value != sub_value:
+            return {**prev, **new}
+    return prev
 
 
 class BaseHaScanner:
@@ -127,8 +147,10 @@ class BaseHaScanner:
         "_connecting",
         "_details",
         "_expire_seconds",
+        "_fresh_advertisement_data",
         "_last_connect_completed_time",
         "_last_detection",
+        "_last_merge_rotation",
         "_loop",
         "_manager",
         "_previous_service_info",
@@ -193,6 +215,13 @@ class BaseHaScanner:
         # Scanners only care about connectable devices. The manager
         # will handle taking care of availability for non-connectable devices
         self._expire_seconds = CONNECTABLE_FALLBACK_MAXIMUM_STALE_ADVERTISEMENT_SECONDS
+        # Per address, the service UUIDs, service data UUIDs and company IDs
+        # seen since the last rotation, kept only while some merged key has not
+        # been seen again; see _async_rotate_merged_advertisement_data.
+        self._fresh_advertisement_data: dict[
+            str, tuple[set[str], set[str], set[int]]
+        ] = {}
+        self._last_merge_rotation = monotonic_time_coarse()
         self._details: dict[str, str | HaBluetoothConnector] = {"source": source}
         self._cancel_track: asyncio.TimerHandle | None = None
         self._connect_failures: dict[str, int] = {}
@@ -593,26 +622,39 @@ class BaseHaScanner:
             address: info.raw for address, info in self._previous_service_info.items()
         }
 
-    def _clear_advertisement_merge_history(self, address: str) -> None:
-        """Keep the device reachable but drop the advertisement data it merges into."""
-        if (prev_info := self._previous_service_info.get(address)) is None:
-            return
+    def _replace_merged_data(
+        self,
+        prev_info: BluetoothServiceInfoBleak,
+        service_uuids: list[_str],
+        service_data: dict[_str, bytes],
+        manufacturer_data: _ManufacturerData,
+        raw: _bytes | None,
+    ) -> None:
+        """Store a copy of a device's record with other merged data."""
         info = BluetoothServiceInfoBleak.__new__(BluetoothServiceInfoBleak)
         info.device = prev_info.device
         info.name = prev_info.name
-        info.manufacturer_data = {}
-        info.service_data = {}
-        info.service_uuids = []
-        info.address = address
+        info.service_uuids = service_uuids
+        info.service_data = service_data
+        info.manufacturer_data = manufacturer_data
+        info.address = prev_info.address
         info.rssi = prev_info.rssi
         info.source = self.source
         info._advertisement = None
         info.connectable = self.connectable
         info.time = prev_info.time
         info.tx_power = prev_info.tx_power
+        info.raw = raw
+        self._previous_service_info[prev_info.address] = info
+
+    def _clear_advertisement_merge_history(self, address: str) -> None:
+        """Keep the device reachable but drop the advertisement data it merges into."""
+        if (prev_info := self._previous_service_info.get(address)) is None:
+            return
         # No raw bytes, so the unchanged-raw shortcut cannot reuse this record
-        info.raw = None
-        self._previous_service_info[address] = info
+        self._replace_merged_data(prev_info, [], {}, {}, None)
+        self._fresh_advertisement_data.pop(address, None)
+        self._fresh_advertisement_data.pop(address, None)
 
     def _async_on_raw_advertisement(
         self,
@@ -685,7 +727,7 @@ class BaseHaScanner:
             None,
         )
 
-    def _async_on_advertisement_internal(  # noqa: C901
+    def _async_on_advertisement_internal(
         self,
         address: _str,
         rssi: _int,
@@ -739,48 +781,22 @@ class BaseHaScanner:
                 info.device.name = local_name
                 info.name = local_name or address
 
-            has_service_uuids = bool(service_uuids)
-            if (
-                has_service_uuids
-                and service_uuids is not prev_info.service_uuids
-                and service_uuids != prev_info.service_uuids
-            ):
-                info.service_uuids = list({*service_uuids, *prev_info.service_uuids})
-            elif not has_service_uuids:
-                info.service_uuids = prev_info.service_uuids
-            else:
-                info.service_uuids = service_uuids
+            info.service_uuids = _merge_service_uuids(
+                prev_info.service_uuids, service_uuids
+            )
+            info.service_data = _merge_service_data(
+                prev_info.service_data, service_data
+            )
+            info.manufacturer_data = _merge_manufacturer_data(
+                prev_info.manufacturer_data, manufacturer_data
+            )
 
-            has_service_data = bool(service_data)
-            if has_service_data and service_data is not prev_info.service_data:
-                for uuid, sub_value in service_data.items():
-                    if (
-                        super_value := prev_info.service_data.get(uuid)
-                    ) is None or super_value != sub_value:
-                        info.service_data = {
-                            **prev_info.service_data,
-                            **service_data,
-                        }
-                        break
-                else:
-                    info.service_data = prev_info.service_data
-            elif not has_service_data:
-                info.service_data = prev_info.service_data
-            else:
-                info.service_data = service_data
-
-            has_manufacturer_data = bool(manufacturer_data)
-            if (
-                has_manufacturer_data
-                and manufacturer_data is not prev_info.manufacturer_data
-            ):
-                info.manufacturer_data = _merge_manufacturer_data(
-                    prev_info.manufacturer_data, manufacturer_data
-                )
-            elif not has_manufacturer_data:
-                info.manufacturer_data = prev_info.manufacturer_data
-            else:
-                info.manufacturer_data = manufacturer_data
+            if (fresh := self._fresh_advertisement_data.get(address)) is not None:
+                # Some merged key was not seen since the last rotation.
+                fresh_uuids, fresh_service_data, fresh_manufacturer_data = fresh
+                fresh_uuids.update(service_uuids)
+                fresh_service_data.update(service_data)
+                fresh_manufacturer_data.update(manufacturer_data)
 
         info.address = address
         info.rssi = rssi
@@ -803,6 +819,69 @@ class BaseHaScanner:
         ]
         for address in expired:
             del self._previous_service_info[address]
+            self._fresh_advertisement_data.pop(address, None)
+        if now - self._last_merge_rotation >= MERGED_ADVERTISEMENT_DATA_ROTATE_SECONDS:
+            self._last_merge_rotation = now
+            self._async_rotate_merged_advertisement_data()
+
+    def _async_rotate_merged_advertisement_data(self) -> None:
+        """
+        Drop merged keys a device stopped sending.
+
+        Merging keeps every service UUID, service data UUID and company ID a
+        device sent, so one corrupt frame stayed forever (#645). For records
+        with raw bytes, keys not seen since the last rotation are dropped, and
+        tracking restarts from the last packet, so a key is gone one to two
+        rotations after it was last seen. Records without raw bytes, from
+        scanners that only send parsed fields, keep plain merging.
+        """
+        fresh_advertisement_data = self._fresh_advertisement_data
+        for prev_info in list(self._previous_service_info.values()):
+            if (raw := prev_info.raw) is None:
+                continue
+            address = prev_info.address
+            service_uuids = prev_info.service_uuids
+            service_data = prev_info.service_data
+            manufacturer_data = prev_info.manufacturer_data
+            parsed = parse_advertisement_data_bytes(raw)
+            if (fresh := fresh_advertisement_data.get(address)) is not None:
+                # Keep the keys seen since the last rotation, plus the last
+                # packet's, which a restored record may lack.
+                fresh_uuids, fresh_service_data, fresh_manufacturer_data = fresh
+                service_uuids = _merge_service_uuids(
+                    [u for u in service_uuids if u in fresh_uuids], parsed[1]
+                )
+                service_data = _merge_service_data(
+                    {k: v for k, v in service_data.items() if k in fresh_service_data},
+                    parsed[2],
+                )
+                manufacturer_data = _merge_manufacturer_data(
+                    {
+                        k: v
+                        for k, v in manufacturer_data.items()
+                        if k in fresh_manufacturer_data
+                    },
+                    parsed[3],
+                )
+                self._replace_merged_data(
+                    prev_info, service_uuids, service_data, manufacturer_data, raw
+                )
+            fresh_uuids = set(parsed[1])
+            fresh_service_data = set(parsed[2])
+            fresh_manufacturer_data = set(parsed[3])
+            if (
+                len(fresh_uuids) == len(service_uuids)
+                and len(fresh_service_data) == len(service_data)
+                and len(fresh_manufacturer_data) == len(manufacturer_data)
+            ):
+                # The last packet holds every merged key.
+                fresh_advertisement_data.pop(address, None)
+            else:
+                fresh_advertisement_data[address] = (
+                    fresh_uuids,
+                    fresh_service_data,
+                    fresh_manufacturer_data,
+                )
 
     def _cancel_expire_devices(self) -> None:
         """Cancel the expiration of old devices."""
