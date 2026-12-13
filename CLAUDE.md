@@ -146,6 +146,10 @@ Tests use `pytest-asyncio` (no auto-mode — mark coroutines explicitly) and
 `freezegun` for time control. `pytest-codspeed` powers the benchmark file
 (`tests/test_benchmark_base_scanner.py`).
 
+A change to what reaches integrations (merging, dispatch, ownership) also gets
+an end-to-end run in a throwaway Home Assistant with real devices through an
+ESPHome proxy: follow the `ha-test` skill in `.agents/skills/ha-test`.
+
 ## Coding conventions
 
 - **Python ≥ 3.11**, target `py311` for ruff/black. Code may use 3.11+

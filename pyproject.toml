@@ -4,7 +4,7 @@ build-backend = "poetry.core.masonry.api"
 
 [project]
 name = "habluetooth"
-version = "7.2.2"
+version = "8.0.0"
 license = "Apache-2.0"
 description = "High availability Bluetooth"
 authors = [{ name = "J. Nick Koston", email = "bluetooth@koston.org" }]
@@ -34,8 +34,8 @@ generate-setup-file = true
 script = "build_ext.py"
 
 [tool.poetry.dependencies]
-python = ">=3.11,<3.15"
-bleak = ">=3.0.2"
+python = ">=3.11,<3.16"
+bleak = ">=3.1.0"
 bleak-retry-connector = ">=4.7.1"
 bluetooth-data-tools = ">=1.29.24"
 bluetooth-adapters = ">=2.4.0"
@@ -185,6 +185,8 @@ select = [
 "conftest.py" = ["D100"]
 # Sphinx config: ``copyright`` is the Sphinx convention, file is not a package
 "docs/conf.py" = ["D100", "A001", "INP001"]
+# Agent skill scripts: command-line tools that print, outside the package
+".agents/**/*" = ["C901", "D103", "INP001", "T201"]
 # Example scripts intentionally use print and aren't a package
 "examples/*" = ["INP001", "T201"]
 # Standalone diagnostic scripts run by hand on a Bluetooth host

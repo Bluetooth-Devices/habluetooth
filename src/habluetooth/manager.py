@@ -85,6 +85,7 @@ FILTER_UUIDS = "UUIDs"
 APPLE_MFR_ID = 76
 APPLE_IBEACON_START_BYTE = 0x02  # iBeacon (tilt_ble)
 APPLE_HOMEKIT_START_BYTE = 0x06  # homekit_controller
+APPLE_PROXIMITY_PAIRING_START_BYTE = 0x07  # AirPods and other Apple accessories
 APPLE_DEVICE_ID_START_BYTE = 0x10  # bluetooth_le_tracker
 APPLE_HOMEKIT_NOTIFY_START_BYTE = 0x11  # homekit_controller
 APPLE_FINDMY_START_BYTE = 0x12  # FindMy network advertisements
@@ -114,8 +115,37 @@ _EventItem = tuple[Any, bytes]
 # The values that made an event-driven advertisement new, keyed by service UUID
 # (a string) or manufacturer id (an integer). An alias for the same reason.
 _EventItems = dict[Any, bytes]
+_ManufacturerData = dict[int, bytes]
 
 _LOGGER = logging.getLogger(__name__)
+
+
+def _manufacturer_data_changed(
+    new: _ManufacturerData, old: _ManufacturerData, same_source: bool
+) -> bool:
+    """
+    Return whether the entries or their order differ; scanners keep the newest last.
+
+    Order only counts from the same scanner: another scanner's order reflects
+    the packets it caught, not a newer reading. The newest entry is checked
+    first: a full compare walks every entry before reaching it, and misses a
+    reordered dict.
+    """
+    if not same_source or len(new) < 2:
+        return new != old
+    newest_id = next(new.__reversed__())
+    if old.get(newest_id) != new[newest_id]:
+        return True
+    old_ids = old.__reversed__()
+    if next(old_ids) != newest_id or new != old:
+        return True
+    # Same entries and newest ID: an earlier ID may still have moved.
+    new_ids = new.__reversed__()
+    next(new_ids)
+    for id_ in new_ids:  # noqa: SIM110
+        if next(old_ids) != id_:
+            return True
+    return False
 
 
 def _dispatch_bleak_callback(
@@ -1267,6 +1297,7 @@ class BluetoothManager:
             if apple_cstr[0] not in {
                 APPLE_IBEACON_START_BYTE,
                 APPLE_HOMEKIT_START_BYTE,
+                APPLE_PROXIMITY_PAIRING_START_BYTE,
                 APPLE_HOMEKIT_NOTIFY_START_BYTE,
                 APPLE_DEVICE_ID_START_BYTE,
                 APPLE_FINDMY_START_BYTE,
@@ -1556,8 +1587,11 @@ class BluetoothManager:
                 (
                     service_info.manufacturer_data
                     is not old_service_info.manufacturer_data
-                    and service_info.manufacturer_data
-                    != old_service_info.manufacturer_data
+                    and _manufacturer_data_changed(
+                        service_info.manufacturer_data,
+                        old_service_info.manufacturer_data,
+                        service_info.source == old_service_info.source,
+                    )
                 )
                 or (
                     service_info.service_data is not old_service_info.service_data

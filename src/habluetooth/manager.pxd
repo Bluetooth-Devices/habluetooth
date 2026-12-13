@@ -25,11 +25,14 @@ cdef set APPLE_START_BYTES_WANTED
 
 cdef unsigned char APPLE_IBEACON_START_BYTE
 cdef unsigned char APPLE_HOMEKIT_START_BYTE
+cdef unsigned char APPLE_PROXIMITY_PAIRING_START_BYTE
 cdef unsigned char APPLE_HOMEKIT_NOTIFY_START_BYTE
 cdef unsigned char APPLE_DEVICE_ID_START_BYTE
 cdef unsigned char APPLE_FINDMY_START_BYTE
 
 cdef object APPLE_MFR_ID
+
+cdef bint _manufacturer_data_changed(dict new, dict old, bint same_source)
 
 @cython.locals(uuids=set)
 cdef _dispatch_bleak_callback(
