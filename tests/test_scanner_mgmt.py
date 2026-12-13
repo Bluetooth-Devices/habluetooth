@@ -668,9 +668,11 @@ async def test_window_end_during_a_start_opens_the_next_window(
 
     with patch.object(use_mgmt, "start_discovery", _window_ends_before_reply):
         await scanner.async_start()
+        # Discovery is off until the queued resume starts the next window.
+        assert _scanning(scanner) is False
         await _drain_background(scanner)
     assert use_mgmt.started == [_ADAPTER_IDX, _ADAPTER_IDX]
-    assert scanner.scanning is True
+    assert _scanning(scanner) is True
     await scanner.async_stop()
 
 
@@ -703,5 +705,32 @@ async def test_window_restart_keeps_scanning_paused_while_connecting(
         await _drain_background(scanner)
         assert use_mgmt.started == [_ADAPTER_IDX, _ADAPTER_IDX]
         assert _scanning(scanner) is False
+    assert _scanning(scanner) is True
+    await scanner.async_stop()
+
+
+async def test_window_end_during_a_resume_waits_for_the_next_one(
+    use_mgmt: FakeMgmt,
+) -> None:
+    """A window that ends while a resume starts keeps scanning off until the next."""
+    scanner = _scanner(BluetoothScanningMode.ACTIVE)
+    scanner.async_setup()
+    await scanner.async_start()
+    start_discovery = use_mgmt.start_discovery
+    scanning_at_start: list[bool] = []
+
+    async def _window_ends_before_reply(idx: int) -> bool:
+        scanning_at_start.append(scanner.scanning)
+        if len(use_mgmt.started) == 1:
+            scanner._async_on_discovering(False)
+        return await start_discovery(idx)
+
+    scanner._async_on_discovering(False)
+    with patch.object(use_mgmt, "start_discovery", _window_ends_before_reply):
+        await _drain_background(scanner)
+        await _drain_background(scanner)
+    # The second resume starts with scanning still off from the first one.
+    assert scanning_at_start == [False, False]
+    assert use_mgmt.started == [_ADAPTER_IDX] * 3
     assert _scanning(scanner) is True
     await scanner.async_stop()

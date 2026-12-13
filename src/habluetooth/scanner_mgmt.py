@@ -124,6 +124,9 @@ class HaScannerMgmt(BaseHaScanner):
         # the restart would run after the stop and resurrect discovery, so the
         # restart consults it before re-issuing the command.
         self._started = False
+        # Discovery resumes queued but not yet running: until they start the
+        # next window, an ended window leaves the adapter not scanning.
+        self._resumes_pending = 0
         self._monitor_handle: int | None = None
         self._connections: set[str] = set()
         self._background_tasks: set[asyncio.Task[Any]] = set()
@@ -174,7 +177,11 @@ class HaScannerMgmt(BaseHaScanner):
         # Use the setter so mode-change subscribers are notified, matching
         # HaScanner.
         self.set_current_mode(mode)
-        self.scanning = True
+        # A window that ended during this start leaves discovery off until the
+        # queued resume starts the next one.
+        self.scanning = (
+            mode is not BluetoothScanningMode.ACTIVE or not self._resumes_pending
+        )
         self._started = True
         self._async_setup_scanner_watchdog()
         self._on_start_success()
@@ -228,11 +235,13 @@ class HaScannerMgmt(BaseHaScanner):
         if active or self._start_stop_lock.locked():
             # The lock orders the resume after any start, stop or restart in
             # flight, and it checks the state once it holds the lock.
+            self._resumes_pending += 1
             self._create_background_task(self._async_resume_discovery())
 
     async def _async_resume_discovery(self) -> None:
         """Start discovery again under the start/stop lock."""
         async with self._start_stop_lock:
+            self._resumes_pending -= 1
             if (
                 not self._started
                 or self.current_mode is not BluetoothScanningMode.ACTIVE
@@ -248,8 +257,9 @@ class HaScannerMgmt(BaseHaScanner):
                 )
                 self.scanning = False
                 return
-            # A connection in progress keeps scanning paused (see connecting()).
-            self.scanning = not self._connecting
+            # A connection in progress keeps scanning paused (see connecting()),
+            # and a window that ended during this start waits for its resume.
+            self.scanning = not self._connecting and not self._resumes_pending
 
     def _async_scanner_watchdog(self) -> None:
         """Restart discovery if the adapter has gone quiet."""
