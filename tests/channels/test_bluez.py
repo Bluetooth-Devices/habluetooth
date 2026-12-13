@@ -311,7 +311,9 @@ def test_read_ready_ignores_malformed_messages(
 
 @pytest.mark.parametrize("monitor_handle", [None, 1])
 def test_truncated_device_found_is_dropped(
-    mock_scanner: MockHaScanner, monitor_handle: int | None
+    mock_scanner: MockHaScanner,
+    monitor_handle: int | None,
+    caplog: pytest.LogCaptureFixture,
 ) -> None:
     """Test a device-found event too short for its fixed fields is ignored."""
     protocol = make_protocol({0: mock_scanner})
@@ -322,6 +324,9 @@ def test_truncated_device_found_is_dropped(
     feed(protocol, truncated, device_found_frame(monitor_handle=monitor_handle))
 
     mock_scanner._async_on_raw_advertisement.assert_called_once()
+    assert [r.levelno for r in caplog.records if "malformed" in r.getMessage()] == [
+        logging.WARNING
+    ]
 
 
 def test_device_cache_reuses_address_and_details(mock_scanner: MockHaScanner) -> None:
@@ -913,6 +918,59 @@ async def test_establish_connection_failure_closes_socket() -> None:
     assert ctl.protocol is None
     assert ctl.sock is None
     mock_sock.close.assert_called_once()
+
+
+@pytest.mark.asyncio
+async def test_establish_connection_failure_keeps_original_error() -> None:
+    """Test a failing close during setup cleanup does not hide the real error."""
+    mock_sock = Mock()
+    mock_sock.fileno.return_value = 1
+    mock_sock.close.side_effect = OSError("close failed")
+    loop = asyncio.get_running_loop()
+
+    with (
+        patch("habluetooth.channels.bluez.btmgmt_socket.open", return_value=mock_sock),
+        patch.object(loop, "add_reader", side_effect=ValueError("bad fd")),
+    ):
+        ctl = MGMTBluetoothCtl(5.0, {})
+        with pytest.raises(ValueError, match="bad fd"):
+            await ctl._establish_connection()
+
+
+@pytest.mark.asyncio
+async def test_reconnect_task_survives_unexpected_error(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """Test an unexpected reconnect error is logged with a traceback and retried."""
+    ctl = MGMTBluetoothCtl(5.0, {})
+    reconnected = asyncio.Event()
+    attempts = 0
+
+    async def mock_establish_connection() -> None:
+        nonlocal attempts
+        attempts += 1
+        if attempts == 1:
+            msg = "Invalid file descriptor: -1"
+            raise ValueError(msg)
+        ctl._on_connection_lost_future = asyncio.get_running_loop().create_future()
+        reconnected.set()
+
+    with (
+        patch.object(
+            ctl, "_establish_connection", side_effect=mock_establish_connection
+        ),
+        patch("habluetooth.channels.bluez.asyncio.sleep", AsyncMock()),
+    ):
+        task = asyncio.create_task(ctl.reconnect_task())
+        await asyncio.wait_for(reconnected.wait(), 1)
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+
+    (warning,) = [r for r in caplog.records if r.levelno == logging.WARNING]
+    assert "Invalid file descriptor" in warning.getMessage()
+    assert warning.exc_info is not None
+    assert "reconnected after 1 failed attempts" in caplog.text
 
 
 @pytest.mark.asyncio

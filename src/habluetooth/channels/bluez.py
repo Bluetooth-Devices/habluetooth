@@ -171,6 +171,8 @@ CONNECTION_ERRORS = (
     asyncio.TimeoutError,
     PermissionError,
 )
+# BluetoothSocketError derives from BaseException, so list it with Exception.
+_RECONNECT_ERRORS = (Exception, *CONNECTION_ERRORS)
 
 
 def _set_future_if_not_done(future: asyncio.Future[None] | None) -> None:
@@ -541,11 +543,11 @@ class BluetoothMGMTProtocol:
         else:
             return
         # Address (6), address type, rssi, flags (4) and AD_Data_Length (2)
-        # come before the advertising data; drop a truncated event.
-        if (
-            frame_end < parse_offset + 14
-            or (scanner := self._scanners.get(controller_idx)) is None
-        ):
+        # come before the advertising data; drop a truncated event visibly.
+        if frame_end < parse_offset + 14:
+            self._log_malformed(header, frame_end)
+            return
+        if (scanner := self._scanners.get(controller_idx)) is None:
             return
         rssi = header[parse_offset + 7]
         if rssi > 127:
@@ -734,7 +736,9 @@ class MGMTBluetoothCtl:
             _LOGGER.debug("Reconnecting to Bluetooth management socket")
             try:
                 await self._establish_connection()
-            except CONNECTION_ERRORS as ex:
+            except _RECONNECT_ERRORS as ex:
+                # Not only connection errors: add_reader can raise ValueError or
+                # RuntimeError, and the retry loop must never die silently.
                 failures += 1
                 # The first failure is visible so a dead side channel shows up
                 # in normal logs; the retries every second stay at debug.
@@ -742,6 +746,7 @@ class MGMTBluetoothCtl:
                     _LOGGER.warning(
                         "Bluetooth management socket reconnect failed, retrying: %s",
                         ex,
+                        exc_info=not isinstance(ex, CONNECTION_ERRORS),
                     )
                 else:
                     _LOGGER.debug(
@@ -774,7 +779,11 @@ class MGMTBluetoothCtl:
             sock.setblocking(False)
             protocol.start_reading(loop)
         except BaseException:
-            sock.close()
+            # Keep the registration error, not a close error, as the cause.
+            try:
+                sock.close()
+            except Exception:
+                _LOGGER.debug("Failed to close the mgmt socket", exc_info=True)
             raise
         _LOGGER.debug("Bluetooth management socket connection established")
         self.sock = sock
