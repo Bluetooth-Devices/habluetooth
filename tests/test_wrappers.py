@@ -3439,6 +3439,10 @@ class FakeBlueZClient(BaseFakeBleakClient):
         self._connected = False
         self.bus_open = False
         self.bus_closed = asyncio.Event()
+        # Set once a GATT call is waiting on BlueZ, so tests drop it mid-call.
+        self.in_call = asyncio.Event()
+        # Model python -O: bleak's bus assert is gone and None.call raises.
+        self.optimized = False
         self.disconnect_calls = 0
         # Service discovery done; GATT calls pass the attribute objects.
         self.services = Mock()
@@ -3469,12 +3473,18 @@ class FakeBlueZClient(BaseFakeBleakClient):
             msg = "Not connected"
             raise BleakError(msg)
         while True:
+            if not self.bus_open and self.optimized:
+                bus: Any = None
+                bus.call()  # AttributeError on None, as bleak raises under -O
             assert self.bus_open  # bleak asserts self._bus between polls
             if not self.is_connected:
                 # BlueZ answers a poll for a gone device with an error reply.
                 msg = "org.bluez.Error.NotConnected"
                 raise BleakError(msg)
-            await asyncio.sleep(0.01)  # InProgress: bleak sleeps and retries
+            # InProgress: bleak sleeps and polls again. Resume only once the
+            # bus is released so tests control the race without timers.
+            self.in_call.set()
+            await self.bus_closed.wait()
 
     async def read_gatt_char(self, *args: Any, **kwargs: Any) -> bytearray:
         """Read like bleak's BlueZ backend."""
@@ -3498,6 +3508,7 @@ class FakeBlueZClient(BaseFakeBleakClient):
             msg = "Not connected"
             raise BleakError(msg)
         assert self.bus_open  # bleak asserts self._bus before its only await
+        self.in_call.set()
         await self.bus_closed.wait()  # the reply is pending until the bus closes
         raise EOFError  # dbus-fast fails pending replies when the bus closes
 
@@ -3968,9 +3979,9 @@ async def test_bluez_drop_during_gatt_poll_fails_with_bleak_error(
     (backend,) = mock_bluez_client.instances
 
     call = asyncio.create_task(gatt_call(client))
-    await asyncio.sleep(0.015)  # the call is now sleeping between polls
+    await backend.in_call.wait()  # the call is now waiting on BlueZ
     backend.drop()
-    await _run_pending_release()  # released at once, under the sleeping poll
+    await _run_pending_release()  # released at once, under the waiting call
     assert not backend.bus_open
     with pytest.raises(BleakError, match="device disconnected") as exc_info:
         await call
@@ -3978,6 +3989,31 @@ async def test_bluez_drop_during_gatt_poll_fails_with_bleak_error(
     # EOFError when the bus closes.
     assert isinstance(exc_info.value.__cause__, AssertionError | EOFError)
     assert backend.disconnect_calls == 1
+
+    cancel_hci0()
+    cancel_hci1()
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("two_adapters", "enable_bluetooth", "install_bleak_catcher")
+async def test_bluez_drop_during_gatt_poll_under_optimize(
+    mock_bluez_client: type[FakeBlueZClient],
+) -> None:
+    """Under python -O the released bus fails with AttributeError; it is mapped."""
+    _, cancel_hci0, cancel_hci1 = _generate_scanners_with_fake_devices()
+    client = await _connect_bluez_wrapper()
+    (backend,) = mock_bluez_client.instances
+    backend.optimized = True
+
+    call = asyncio.create_task(client.read_gatt_char(_gatt_char()))
+    await backend.in_call.wait()
+    backend.drop()
+    await _run_pending_release()
+
+    with pytest.raises(BleakError, match="device disconnected") as exc_info:
+        await call
+    assert isinstance(exc_info.value.__cause__, AttributeError)
+    assert exc_info.value.__cause__.obj is None
 
     cancel_hci0()
     cancel_hci1()
@@ -4013,13 +4049,14 @@ async def test_bluez_unrelated_attribute_error_after_release_propagates(
     (backend,) = mock_bluez_client.instances
 
     async def _buggy() -> bytearray:
+        backend.in_call.set()
         await backend.bus_closed.wait()
         msg = "typo"
         raise AttributeError(msg, name="typo", obj=object())
 
     backend._poll = _buggy  # type: ignore[method-assign]
     call = asyncio.create_task(client.read_gatt_char(_gatt_char()))
-    await asyncio.sleep(0.015)
+    await backend.in_call.wait()
     backend.drop()
     await _run_pending_release()
 
