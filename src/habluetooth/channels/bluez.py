@@ -10,6 +10,7 @@ from struct import Struct
 from struct import error as struct_error
 from typing import TYPE_CHECKING, Any, cast
 
+from bleak.assigned_numbers import AdvertisementDataType
 from bluetooth_data_tools import monotonic_time_coarse
 from btsocket import btmgmt_socket
 from btsocket.btmgmt_socket import BluetoothSocketError
@@ -25,6 +26,7 @@ from ..const import (
     MEDIUM_CONN_TIMEOUT,
     MEDIUM_MAX_CONN_INTERVAL,
     MEDIUM_MIN_CONN_INTERVAL,
+    PASSIVE_SCAN_FLAGS,
     ConnectParams,
 )
 
@@ -105,6 +107,15 @@ DISCOVERY_PACK = DISCOVERY_STRUCT.pack
 MONITOR_HANDLE_STRUCT = Struct("<H")
 MONITOR_HANDLE_PACK = MONITOR_HANDLE_STRUCT.pack
 MONITOR_HANDLE_UNPACK = MONITOR_HANDLE_STRUCT.unpack
+# One mgmt_adv_pattern: AD type, offset, length, then a fixed 31-byte value.
+ADV_PATTERN_STRUCT = Struct("<BBB31s")
+# ADD_ADV_PATTERNS_MONITOR parameters: pattern count, then the patterns. The
+# kernel rejects a monitor without patterns (INVALID_PARAMS), and mgmt has no
+# match-all, so match the FLAGS values HaScanner's passive scan uses.
+PASSIVE_MONITOR_PATTERNS = bytes((len(PASSIVE_SCAN_FLAGS),)) + b"".join(
+    ADV_PATTERN_STRUCT.pack(AdvertisementDataType.FLAGS, 0, 1, bytes((flags,)))
+    for flags in PASSIVE_SCAN_FLAGS
+)
 # DISCONNECT carries bdaddr (6) + address type (1).
 DISCONNECT_STRUCT = Struct("<6sB")
 DISCONNECT_PACK = DISCONNECT_STRUCT.pack
@@ -888,14 +899,15 @@ class MGMTBluetoothCtl:
 
     async def add_adv_pattern_monitor(self, adapter_idx: int) -> int | None:
         """
-        Register a match-all advertisement monitor for passive scanning.
+        Register an advertisement monitor for passive scanning.
 
-        A pattern_count of 0 tells the controller to report every
-        advertisement via ADV_MONITOR_DEVICE_FOUND. Returns the assigned
-        monitor handle (for later removal), or None on failure.
+        The monitor matches the PASSIVE_SCAN_FLAGS FLAGS values, like
+        HaScanner's passive scan, and the controller reports matches via
+        ADV_MONITOR_DEVICE_FOUND. Returns the assigned monitor handle (for
+        later removal), or None on failure.
         """
         result = await self._send_command_await(
-            MGMT_OP_ADD_ADV_PATTERNS_MONITOR, adapter_idx, b"\x00"
+            MGMT_OP_ADD_ADV_PATTERNS_MONITOR, adapter_idx, PASSIVE_MONITOR_PATTERNS
         )
         if result is None:
             return None

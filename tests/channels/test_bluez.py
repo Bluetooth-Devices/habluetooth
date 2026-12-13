@@ -47,6 +47,7 @@ from habluetooth.const import (
     MEDIUM_CONN_TIMEOUT,
     MEDIUM_MAX_CONN_INTERVAL,
     MEDIUM_MIN_CONN_INTERVAL,
+    PASSIVE_SCAN_FLAGS,
     ConnectParams,
 )
 from habluetooth.scanner_bleak import HaScanner
@@ -2104,7 +2105,7 @@ async def test_command_response_for_unregistered_command_is_ignored() -> None:
 
 @pytest.mark.asyncio
 async def test_add_adv_pattern_monitor_success() -> None:
-    """add_adv_pattern_monitor returns the handle and sends a match-all monitor."""
+    """add_adv_pattern_monitor returns the handle and sends the FLAGS patterns."""
     mgmt_ctl, mock_protocol = _mgmt_ctl_with_mock_protocol()
     # Command complete returns the assigned monitor handle (uint16 little-endian).
     mock_protocol.command_response = _stub_command_response(0x00, b"\x07\x00")
@@ -2113,9 +2114,15 @@ async def test_add_adv_pattern_monitor_success() -> None:
 
     sent = mock_protocol._write_to_socket.call_args[0][0]
     assert sent[0:2] == MGMT_OP_ADD_ADV_PATTERNS_MONITOR.to_bytes(2, "little")
-    # param_len 1, pattern_count 0 (match all)
-    assert sent[4:6] == b"\x01\x00"
-    assert sent[6] == 0x00
+    params = sent[6:]
+    assert int.from_bytes(sent[4:6], "little") == len(params)
+    # The kernel rejects a monitor without patterns, so there must be some.
+    assert PASSIVE_SCAN_FLAGS
+    # Pattern count, then per pattern: AD type FLAGS, offset 0, length 1, and
+    # the value padded to 31 bytes.
+    assert params == bytes((len(PASSIVE_SCAN_FLAGS),)) + b"".join(
+        bytes((0x01, 0, 1, flags)) + bytes(30) for flags in PASSIVE_SCAN_FLAGS
+    )
 
 
 @pytest.mark.asyncio
