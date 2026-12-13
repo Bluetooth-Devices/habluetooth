@@ -34,6 +34,13 @@ from .models import BluetoothReachabilityIntent
 FILTER_UUIDS: Final = "UUIDs"
 _LOGGER = logging.getLogger(__name__)
 
+# How long a dropped BlueZ backend keeps its D-Bus connection before it is
+# released. bleak's GATT read/write loops poll on InProgress and assert the bus
+# between polls, so releasing it under them raises AssertionError in the
+# caller. Once the device is gone BlueZ answers the next poll with an error,
+# so in-flight operations fail with BleakDBusError well within this window.
+_BLUEZ_BUS_RELEASE_DELAY: Final = 5.0
+
 
 def _get_device_address_type(device: BLEDevice) -> int:
     """
@@ -479,6 +486,9 @@ class HaBleakClientWrapper(BleakClient):
 
     async def _async_release_bluez_bus(self, backend: BaseBleakClient) -> None:
         """Close the D-Bus connection of a backend whose device is gone."""
+        # Let GATT operations still polling on this bus fail with their own
+        # BleakError first; see _BLUEZ_BUS_RELEASE_DELAY.
+        await asyncio.sleep(_BLUEZ_BUS_RELEASE_DELAY)
         try:
             # With the device gone this skips the D-Bus Disconnect call and
             # only closes the bus.

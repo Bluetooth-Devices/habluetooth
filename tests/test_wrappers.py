@@ -3452,6 +3452,19 @@ class FakeBlueZClient(BaseFakeBleakClient):
         if self._disconnected_callback is not None:
             self._disconnected_callback()
 
+    async def read_gatt_char(self, *args: Any, **kwargs: Any) -> bytearray:
+        """Poll like bleak's BlueZ read: retry on InProgress, assert the bus."""
+        if not self._connected:
+            msg = "Not connected"
+            raise BleakError(msg)
+        while True:
+            assert self.bus_open  # bleak asserts self._bus between polls
+            if not self.is_connected:
+                # BlueZ answers a poll for a gone device with an error reply.
+                msg = "org.bluez.Error.NotConnected"
+                raise BleakError(msg)
+            await asyncio.sleep(0.01)  # InProgress: bleak sleeps and retries
+
     async def disconnect(self, *args: Any, **kwargs: Any) -> None:
         """Disconnect the device if still up, then release the bus."""
         self.disconnect_calls += 1
@@ -3471,11 +3484,20 @@ def mock_bluez_client_fixture() -> Generator[type[FakeBlueZClient], None, None]:
     class _FakeBlueZClient(FakeBlueZClient):
         instances: ClassVar[list[FakeBlueZClient]] = []
 
-    with patch(
-        "habluetooth.wrappers.get_platform_client_backend_type",
-        return_value=(_FakeBlueZClient, BleakBackend.BLUEZ_DBUS),
+    with (
+        patch(
+            "habluetooth.wrappers.get_platform_client_backend_type",
+            return_value=(_FakeBlueZClient, BleakBackend.BLUEZ_DBUS),
+        ),
+        patch("habluetooth.wrappers._BLUEZ_BUS_RELEASE_DELAY", 0),
     ):
         yield _FakeBlueZClient
+
+
+async def _run_pending_release() -> None:
+    """Let a scheduled (zero-delay) bus release run to completion."""
+    for _ in range(3):
+        await asyncio.sleep(0)
 
 
 async def _connect_bluez_wrapper(
@@ -3503,7 +3525,7 @@ async def test_bluez_bus_released_after_peer_disconnect(
 
     backend.drop()
     assert disconnected == [client]
-    await asyncio.sleep(0)
+    await _run_pending_release()
     assert not backend.bus_open
     assert backend.disconnect_calls == 1
 
@@ -3522,7 +3544,7 @@ async def test_bluez_bus_released_without_disconnected_callback(
     (backend,) = mock_bluez_client.instances
 
     backend.drop()
-    await asyncio.sleep(0)
+    await _run_pending_release()
     assert not backend.bus_open
 
     cancel_hci0()
@@ -3541,7 +3563,7 @@ async def test_bluez_user_disconnect_does_not_release_twice(
     (backend,) = mock_bluez_client.instances
 
     await client.disconnect()
-    await asyncio.sleep(0)
+    await _run_pending_release()
     assert disconnected == [client]
     assert not backend.bus_open
     assert backend.disconnect_calls == 1
@@ -3563,7 +3585,7 @@ async def test_bluez_reconnect_while_release_pending(
     old.drop()
     await client.connect()
     new = mock_bluez_client.instances[1]
-    await asyncio.sleep(0)
+    await _run_pending_release()
     assert not old.bus_open
     assert new.bus_open
     assert new.is_connected
@@ -3587,7 +3609,7 @@ async def test_bluez_bus_release_error_is_logged_at_debug(
 
     with caplog.at_level(logging.DEBUG, logger="habluetooth.wrappers"):
         backend.drop()
-        await asyncio.sleep(0)
+        await _run_pending_release()
     assert backend.disconnect_calls == 1
     records = [
         r for r in caplog.records if "error releasing the D-Bus connection" in r.message
@@ -3618,7 +3640,7 @@ async def test_non_bluez_backend_not_released_on_drop() -> None:
     (backend,) = _OtherClient.instances
 
     backend.drop()
-    await asyncio.sleep(0)
+    await _run_pending_release()
     assert disconnected == [client]
     assert backend.bus_open
     assert backend.disconnect_calls == 0
@@ -3667,7 +3689,7 @@ async def test_bluez_unexpected_release_error_is_logged_at_warning(
 
     with caplog.at_level(logging.DEBUG, logger="habluetooth.wrappers"):
         backend.drop()
-        await asyncio.sleep(0)
+        await _run_pending_release()
     records = [
         r for r in caplog.records if "error releasing the D-Bus connection" in r.message
     ]
@@ -3699,7 +3721,7 @@ async def test_bluez_callback_during_connect_retry_does_not_release(
         self.bus_open = True
         self._connected = True
         self.drop()  # le-connection-abort-by-local: BlueZ reports the drop
-        await asyncio.sleep(0)  # let any scheduled release run mid-connect
+        await _run_pending_release()  # let any scheduled release run mid-connect
         self.bus_open = True  # the retry's new bus
         self._connected = True
 
@@ -3715,7 +3737,7 @@ async def test_bluez_callback_during_connect_retry_does_not_release(
 
     # Once connected, a real drop releases the bus.
     backend.drop()
-    await asyncio.sleep(0)
+    await _run_pending_release()
     assert disconnected == [client, client]
     assert backend.disconnect_calls == 1
     assert not backend.bus_open
@@ -3737,14 +3759,14 @@ async def test_bluez_set_disconnected_callback_keeps_release(
 
     client.set_disconnected_callback(disconnected.append)
     backend.drop()
-    await asyncio.sleep(0)
+    await _run_pending_release()
     assert disconnected == [client]
     assert not backend.bus_open
 
     # On the dropped backend a new callback no longer arms a release.
     client.set_disconnected_callback(disconnected.append)
     backend.drop()
-    await asyncio.sleep(0)
+    await _run_pending_release()
     assert disconnected == [client, client]
     assert backend.disconnect_calls == 1
 
@@ -3772,7 +3794,7 @@ async def test_bluez_drop_before_release_armed_still_releases(
         client = await _connect_bluez_wrapper(disconnected.append)
     (backend,) = mock_bluez_client.instances
 
-    await asyncio.sleep(0)
+    await _run_pending_release()
     assert disconnected == [client]
     assert backend.disconnect_calls == 1
     assert not backend.bus_open
@@ -3794,7 +3816,7 @@ async def test_bluez_no_release_after_manager_shutdown(
 
     with mock_shutdown(_get_manager()):
         backend.drop()
-        await asyncio.sleep(0)
+        await _run_pending_release()
     assert disconnected == [client]
     assert backend.disconnect_calls == 0
     assert backend.bus_open
@@ -3824,7 +3846,7 @@ async def test_bluez_failed_user_disconnect_after_drop_releases(
     backend.disconnect = _drop_then_raise  # type: ignore[method-assign]
     with pytest.raises(TimeoutError):
         await client.disconnect()
-    await asyncio.sleep(0)
+    await _run_pending_release()
     assert backend.disconnect_calls == 2
     assert not backend.bus_open
 
@@ -3849,9 +3871,36 @@ async def test_bluez_failed_user_disconnect_with_link_up_does_not_release(
     backend.disconnect = _raise  # type: ignore[method-assign]
     with pytest.raises(TimeoutError):
         await client.disconnect()
-    await asyncio.sleep(0)
+    await _run_pending_release()
     assert backend.disconnect_calls == 1
     assert backend.bus_open
+
+    cancel_hci0()
+    cancel_hci1()
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("two_adapters", "enable_bluetooth", "install_bleak_catcher")
+async def test_bluez_drop_during_gatt_poll_fails_with_bleak_error(
+    mock_bluez_client: type[FakeBlueZClient],
+) -> None:
+    """A drop under a polling GATT read fails it with BleakError, then releases."""
+    _, cancel_hci0, cancel_hci1 = _generate_scanners_with_fake_devices()
+    await _connect_bluez_wrapper()
+    (backend,) = mock_bluez_client.instances
+
+    with patch("habluetooth.wrappers._BLUEZ_BUS_RELEASE_DELAY", 0.05):
+        read = asyncio.create_task(backend.read_gatt_char())
+        await asyncio.sleep(0.015)  # the read is now sleeping between polls
+        backend.drop()
+        with pytest.raises(BleakError, match="NotConnected"):
+            await read
+        assert backend.disconnect_calls == 0  # the release waits out the read
+
+        await asyncio.sleep(0.06)
+        await _run_pending_release()
+    assert not backend.bus_open
+    assert backend.disconnect_calls == 1
 
     cancel_hci0()
     cancel_hci1()
