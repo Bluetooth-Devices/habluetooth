@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 from typing import TYPE_CHECKING
 from unittest.mock import patch
 
@@ -732,5 +733,23 @@ async def test_window_end_during_a_resume_waits_for_the_next_one(
     # The second resume starts with scanning still off from the first one.
     assert scanning_at_start == [False, False]
     assert use_mgmt.started == [_ADAPTER_IDX] * 3
+    assert _scanning(scanner) is True
+    await scanner.async_stop()
+
+
+async def test_resume_cancelled_by_teardown_does_not_pause_the_next_start(
+    use_mgmt: FakeMgmt,
+) -> None:
+    """A queued resume cancelled by teardown leaves no pending count behind."""
+    scanner = _scanner(BluetoothScanningMode.ACTIVE)
+    scanner.async_setup()
+    await scanner.async_start()
+    scanner._async_on_discovering(False)
+    scanner._unsetup()
+    for task in list(scanner._background_tasks):
+        with contextlib.suppress(asyncio.CancelledError):
+            await task
+    scanner.async_setup()
+    await scanner.async_start()
     assert _scanning(scanner) is True
     await scanner.async_stop()

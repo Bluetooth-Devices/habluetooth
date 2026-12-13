@@ -150,6 +150,8 @@ class HaScannerMgmt(BaseHaScanner):
         # teardown; the done callback drops each task from the set.
         for task in self._background_tasks:
             task.cancel()
+        # A resume cancelled before it got the lock never counted itself down.
+        self._resumes_pending = 0
 
     async def async_start(self) -> None:
         """Start mgmt discovery for this adapter."""
