@@ -3625,3 +3625,29 @@ async def test_non_bluez_backend_not_released_on_drop() -> None:
 
     cancel_hci0()
     cancel_hci1()
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("two_adapters", "enable_bluetooth", "install_bleak_catcher")
+async def test_bluez_disconnect_keeps_newer_disconnecting_backend(
+    mock_bluez_client: type[FakeBlueZClient],
+) -> None:
+    """A finishing disconnect does not clear a marker a newer one has set."""
+    _, cancel_hci0, cancel_hci1 = _generate_scanners_with_fake_devices()
+    client = await _connect_bluez_wrapper()
+    (backend,) = mock_bluez_client.instances
+    newer_backend = Mock()
+    original_disconnect = backend.disconnect
+
+    async def _disconnect_overtaken(*args: Any, **kwargs: Any) -> None:
+        # A later disconnect() of a newer backend starts while this one is
+        # still in flight.
+        client._disconnecting_backend = newer_backend
+        await original_disconnect(*args, **kwargs)
+
+    backend.disconnect = _disconnect_overtaken  # type: ignore[method-assign]
+    await client.disconnect()
+    assert client._disconnecting_backend is newer_backend
+
+    cancel_hci0()
+    cancel_hci1()
