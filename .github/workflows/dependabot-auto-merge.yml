@@ -56,15 +56,18 @@ jobs:
           # Dependabot's own commits are committed by GitHub (web-flow) with a
           # verified signature; an amend or rebase by a person keeps the author
           # and message but changes the committer, so require all three.
-          read -r commit_author committer verified < <(gh api "repos/$GH_REPO/commits/$HEAD_SHA" \
-            --jq '[.author.login // "-", .committer.login // "-", .commit.verification.verified] | @tsv')
+          # Fetch the head commit once, so the provenance check and the update
+          # metadata below come from the same object.
+          commit="$(gh api "repos/$GH_REPO/commits/$HEAD_SHA")"
+          read -r commit_author committer verified < <(jq -r \
+            '[.author.login // "-", .committer.login // "-", .commit.verification.verified] | @tsv' <<< "$commit")
           if [ "$pr_author" != "app/dependabot" ] || [ "$commit_author" != "dependabot[bot]" ] \
             || [ "$committer" != "web-flow" ] || [ "$verified" != "true" ]; then
             echo "PR #$pr ($pr_author) or head commit (author $commit_author, committer $committer, verified $verified) is not from Dependabot"
             exit 0
           fi
 
-          message="$(gh api "repos/$GH_REPO/commits/$HEAD_SHA" --jq .commit.message)"
+          message="$(jq -r .commit.message <<< "$commit")"
           if grep -q 'update-type: version-update:semver-major' <<< "$message"; then
             echo "PR #$pr includes a semver-major update; leaving it for review"
             exit 0
