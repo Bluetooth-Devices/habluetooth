@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import errno
 import logging
 from asyncio import timeout as asyncio_timeout
 from contextlib import asynccontextmanager
@@ -260,6 +261,11 @@ def make_bluez_details(address: str, adapter: str) -> dict[str, Any]:
     }
 
 
+def _is_enomem(ex: BaseException) -> bool:
+    """Return whether an exception is an OSError with errno ENOMEM."""
+    return isinstance(ex, OSError) and ex.errno == errno.ENOMEM
+
+
 class BluetoothMGMTProtocol:
     """Bluetooth MGMT protocol."""
 
@@ -297,7 +303,7 @@ class BluetoothMGMTProtocol:
         _set_future_if_not_done(self.connection_made_future)
         self.transport = cast("asyncio.Transport", transport)
 
-    def _write_to_socket(self, data: bytes) -> None:
+    def _write_to_socket(self, data: bytes, *, quiet_enomem: bool = False) -> None:
         """
         Write data directly to the socket, bypassing asyncio transport.
 
@@ -308,6 +314,9 @@ class BluetoothMGMTProtocol:
 
         Since mgmt sockets are SOCK_RAW, sends are atomic - either the entire
         packet is sent or nothing is sent.
+
+        With ``quiet_enomem`` an ENOMEM error is re-raised without being
+        logged, for callers that handle it themselves.
         """
         try:
             n = self._sock.send(data)
@@ -319,8 +328,9 @@ class BluetoothMGMTProtocol:
                     "Bluetooth mgmt socket returned 0 for %d bytes (kernel bug fix)",
                     len(data),
                 )
-        except Exception:
-            _LOGGER.exception("Failed to write to mgmt socket")
+        except Exception as ex:
+            if not (quiet_enomem and _is_enomem(ex)):
+                _LOGGER.exception("Failed to write to mgmt socket")
             raise
 
     @asynccontextmanager
@@ -1230,27 +1240,47 @@ class MGMTBluetoothCtl:
             timeout,  # timeout
         )
 
-        # Send the command
-        try:
-            header = COMMAND_HEADER_PACK(
-                MGMT_OP_LOAD_CONN_PARAM,  # opcode
-                adapter_idx,  # controller index
-                len(cmd_data),  # parameter length
-            )
-            self.protocol._write_to_socket(header + cmd_data)
-            _LOGGER.debug(
-                "Loaded conn params for %s: interval=%d-%d, latency=%d, timeout=%d",
-                address,
-                min_interval,
-                max_interval,
-                latency,
-                timeout,
-            )
-        except Exception:
-            _LOGGER.exception("Failed to load conn params")
+        if not self._send_load_conn_param(adapter_idx, address, cmd_data):
             return False
-        else:
-            return True
+        _LOGGER.debug(
+            "Loaded conn params for %s: interval=%d-%d, latency=%d, timeout=%d",
+            address,
+            min_interval,
+            max_interval,
+            latency,
+            timeout,
+        )
+        return True
+
+    def _send_load_conn_param(
+        self, adapter_idx: int, address: str, cmd_data: bytes
+    ) -> bool:
+        """
+        Send MGMT_OP_LOAD_CONN_PARAM and return whether the kernel applied it.
+
+        The kernel stores the parameters before it queues the command-complete
+        reply on our socket. When our receive queue is full, queueing that
+        reply fails and send() raises ENOMEM, but the parameters are already
+        applied, so ENOMEM counts as success.
+        """
+        if TYPE_CHECKING:
+            assert self.protocol is not None
+        header = COMMAND_HEADER_PACK(
+            MGMT_OP_LOAD_CONN_PARAM, adapter_idx, len(cmd_data)
+        )
+        try:
+            self.protocol._write_to_socket(header + cmd_data, quiet_enomem=True)
+        except Exception as ex:
+            if not _is_enomem(ex):
+                _LOGGER.exception("Failed to load conn params")
+                return False
+            _LOGGER.debug(
+                "hci%u: Loaded conn params for %s; the kernel dropped its reply"
+                " because the mgmt receive queue was full",
+                adapter_idx,
+                address,
+            )
+        return True
 
     def load_conn_params_explicit(
         self,
@@ -1299,25 +1329,15 @@ class MGMTBluetoothCtl:
             timeout,
         )
 
-        # Send the command
-        try:
-            header = COMMAND_HEADER_PACK(
-                MGMT_OP_LOAD_CONN_PARAM,  # opcode
-                adapter_idx,  # controller index
-                len(cmd_data),  # parameter length
-            )
-            self.protocol._write_to_socket(header + cmd_data)
-            _LOGGER.debug(
-                "Loaded explicit conn params for %s:"
-                " interval=%d-%d, latency=%d, timeout=%d",
-                address,
-                min_interval,
-                max_interval,
-                latency,
-                timeout,
-            )
-        except Exception:
-            _LOGGER.exception("Failed to load conn params")
+        if not self._send_load_conn_param(adapter_idx, address, cmd_data):
             return False
-        else:
-            return True
+        _LOGGER.debug(
+            "Loaded explicit conn params for %s:"
+            " interval=%d-%d, latency=%d, timeout=%d",
+            address,
+            min_interval,
+            max_interval,
+            latency,
+            timeout,
+        )
+        return True

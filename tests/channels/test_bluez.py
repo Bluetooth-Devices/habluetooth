@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import errno
 import logging
 import re
 from typing import TYPE_CHECKING, Any
@@ -1072,6 +1073,87 @@ def test_load_conn_params_explicit_transport_error(
 
     assert result is False
     assert "Failed to load conn params" in caplog.text
+
+
+def _ctl_with_send_error(
+    event_loop: asyncio.AbstractEventLoop, error: Exception
+) -> tuple[MGMTBluetoothCtl, Mock]:
+    """Return a ctl whose real protocol writes to a socket raising ``error``."""
+    mock_socket = Mock()
+    mock_socket.send = Mock(side_effect=error)
+    protocol = BluetoothMGMTProtocol(
+        event_loop.create_future(),
+        {},
+        Mock(),
+        Mock(return_value=False),
+        mock_socket,
+        {},
+    )
+    protocol.transport = Mock()
+    ctl = MGMTBluetoothCtl(5.0, {})
+    ctl.protocol = protocol
+    return ctl, mock_socket
+
+
+def _load_fast(ctl: MGMTBluetoothCtl) -> bool:
+    return ctl.load_conn_params(
+        0, "AA:BB:CC:DD:EE:FF", BDADDR_LE_PUBLIC, ConnectParams.FAST
+    )
+
+
+def _load_explicit(ctl: MGMTBluetoothCtl) -> bool:
+    return ctl.load_conn_params_explicit(
+        0, "AA:BB:CC:DD:EE:FF", BDADDR_LE_PUBLIC, 800, 800, 0, 300
+    )
+
+
+@pytest.mark.parametrize("load", [_load_fast, _load_explicit])
+def test_load_conn_params_enomem_counts_as_applied(
+    event_loop: asyncio.AbstractEventLoop,
+    caplog: pytest.LogCaptureFixture,
+    load: Callable[[MGMTBluetoothCtl], bool],
+) -> None:
+    """ENOMEM means only the kernel's reply was dropped; the params applied."""
+    ctl, mock_socket = _ctl_with_send_error(
+        event_loop, OSError(errno.ENOMEM, "Cannot allocate memory")
+    )
+
+    with caplog.at_level(logging.DEBUG):
+        assert load(ctl) is True
+
+    mock_socket.send.assert_called_once()
+    assert not [r for r in caplog.records if r.levelno >= logging.WARNING]
+    assert "mgmt receive queue was full" in caplog.text
+
+
+@pytest.mark.parametrize("load", [_load_fast, _load_explicit])
+def test_load_conn_params_other_oserror_still_fails(
+    event_loop: asyncio.AbstractEventLoop,
+    caplog: pytest.LogCaptureFixture,
+    load: Callable[[MGMTBluetoothCtl], bool],
+) -> None:
+    """Errors other than ENOMEM still fail and log as before."""
+    ctl, _ = _ctl_with_send_error(event_loop, OSError(errno.EIO, "I/O error"))
+
+    assert load(ctl) is False
+
+    errors = [r.getMessage() for r in caplog.records if r.levelno == logging.ERROR]
+    assert errors == ["Failed to write to mgmt socket", "Failed to load conn params"]
+
+
+def test_write_to_socket_enomem_logged_for_other_commands(
+    event_loop: asyncio.AbstractEventLoop, caplog: pytest.LogCaptureFixture
+) -> None:
+    """Without quiet_enomem, ENOMEM is still logged and re-raised."""
+    ctl, _ = _ctl_with_send_error(
+        event_loop, OSError(errno.ENOMEM, "Cannot allocate memory")
+    )
+    assert ctl.protocol is not None
+
+    with pytest.raises(OSError, match="Cannot allocate memory"):
+        ctl.protocol._write_to_socket(b"\x25\x00\x00\x00\x00\x00")
+
+    assert "Failed to write to mgmt socket" in caplog.text
 
 
 def test_kernel_bug_workaround_send_returns_zero(
