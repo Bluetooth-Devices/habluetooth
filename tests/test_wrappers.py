@@ -15,6 +15,8 @@ import bleak
 import pytest
 import pytest_asyncio
 from bleak.backends import BleakBackend
+from bleak.backends.characteristic import BleakGATTCharacteristic
+from bleak.backends.descriptor import BleakGATTDescriptor
 from bleak.backends.device import BLEDevice
 from bleak.exc import BleakError
 from bleak_retry_connector import Allocations
@@ -48,7 +50,13 @@ from . import (
 )
 
 if TYPE_CHECKING:
-    from collections.abc import AsyncGenerator, Awaitable, Callable, Generator
+    from collections.abc import (
+        AsyncGenerator,
+        Awaitable,
+        Callable,
+        Coroutine,
+        Generator,
+    )
 
     from bleak.backends.scanner import AdvertisementData
 
@@ -3431,7 +3439,14 @@ class FakeBlueZClient(BaseFakeBleakClient):
         self._disconnected_callback = kwargs.get("disconnected_callback")
         self._connected = False
         self.bus_open = False
+        self.bus_closed = asyncio.Event()
+        # Set once a GATT call is waiting on BlueZ, so tests drop it mid-call.
+        self.in_call = asyncio.Event()
+        # Model python -O: bleak's bus assert is gone and None.call raises.
+        self.optimized = False
         self.disconnect_calls = 0
+        # Service discovery done; GATT calls pass the attribute objects.
+        self.services = Mock()
         type(self).instances.append(self)
 
     def set_disconnected_callback(self, callback: Any, **kwargs: Any) -> None:
@@ -3453,18 +3468,58 @@ class FakeBlueZClient(BaseFakeBleakClient):
         if self._disconnected_callback is not None:
             self._disconnected_callback()
 
-    async def read_gatt_char(self, *args: Any, **kwargs: Any) -> bytearray:
-        """Poll like bleak's BlueZ read: retry on InProgress, assert the bus."""
+    async def _poll(self) -> bytearray:
+        """Poll like bleak's BlueZ GATT calls: retry on InProgress, assert the bus."""
         if not self._connected:
             msg = "Not connected"
             raise BleakError(msg)
         while True:
+            if not self.bus_open and self.optimized:
+                bus: Any = None
+                bus.call()  # AttributeError on None, as bleak raises under -O
             assert self.bus_open  # bleak asserts self._bus between polls
             if not self.is_connected:
                 # BlueZ answers a poll for a gone device with an error reply.
                 msg = "org.bluez.Error.NotConnected"
                 raise BleakError(msg)
-            await asyncio.sleep(0.01)  # InProgress: bleak sleeps and retries
+            # InProgress: bleak sleeps and polls again. Resume only once the
+            # bus is released so tests control the race without timers.
+            self.in_call.set()
+            await self.bus_closed.wait()
+
+    async def read_gatt_char(self, *args: Any, **kwargs: Any) -> bytearray:
+        """Read like bleak's BlueZ backend."""
+        return await self._poll()
+
+    async def write_gatt_char(self, *args: Any, **kwargs: Any) -> None:
+        """Write like bleak's BlueZ backend."""
+        await self._poll()
+
+    async def read_gatt_descriptor(self, *args: Any, **kwargs: Any) -> bytearray:
+        """Read a descriptor like bleak's BlueZ backend."""
+        return await self._poll()
+
+    async def write_gatt_descriptor(self, *args: Any, **kwargs: Any) -> None:
+        """Write a descriptor like bleak's BlueZ backend."""
+        await self._poll()
+
+    async def _await_reply(self) -> None:
+        """Await one D-Bus reply like bleak's notify calls; EOFError on close."""
+        if not self._connected:
+            msg = "Not connected"
+            raise BleakError(msg)
+        assert self.bus_open  # bleak asserts self._bus before its only await
+        self.in_call.set()
+        await self.bus_closed.wait()  # the reply is pending until the bus closes
+        raise EOFError  # dbus-fast fails pending replies when the bus closes
+
+    async def start_notify(self, *args: Any, **kwargs: Any) -> None:
+        """Start notify like bleak's BlueZ backend."""
+        await self._await_reply()
+
+    async def stop_notify(self, *args: Any, **kwargs: Any) -> None:
+        """Stop notify like bleak's BlueZ backend."""
+        await self._await_reply()
 
     async def disconnect(self, *args: Any, **kwargs: Any) -> None:
         """Disconnect the device if still up, then release the bus."""
@@ -3476,6 +3531,7 @@ class FakeBlueZClient(BaseFakeBleakClient):
         if self.release_error is not None:
             raise self.release_error
         self.bus_open = False
+        self.bus_closed.set()
 
 
 @pytest.fixture(name="mock_bluez_client")
@@ -3485,18 +3541,15 @@ def mock_bluez_client_fixture() -> Generator[type[FakeBlueZClient], None, None]:
     class _FakeBlueZClient(FakeBlueZClient):
         instances: ClassVar[list[FakeBlueZClient]] = []
 
-    with (
-        patch(
-            "habluetooth.wrappers.get_platform_client_backend_type",
-            return_value=(_FakeBlueZClient, BleakBackend.BLUEZ_DBUS),
-        ),
-        patch("habluetooth.wrappers._BLUEZ_BUS_RELEASE_DELAY", 0),
+    with patch(
+        "habluetooth.wrappers.get_platform_client_backend_type",
+        return_value=(_FakeBlueZClient, BleakBackend.BLUEZ_DBUS),
     ):
         yield _FakeBlueZClient
 
 
 async def _run_pending_release() -> None:
-    """Let a scheduled (zero-delay) bus release run to completion."""
+    """Let a scheduled bus release run to completion."""
     for _ in range(3):
         await asyncio.sleep(0)
 
@@ -3880,28 +3933,159 @@ async def test_bluez_failed_user_disconnect_with_link_up_does_not_release(
     cancel_hci1()
 
 
+def _gatt_char() -> Mock:
+    """Return a writable characteristic the wrapper resolves as given."""
+    char = Mock(spec=BleakGATTCharacteristic)
+    char.properties = ["read", "write", "notify"]
+    return char
+
+
+def _gatt_descriptor() -> Mock:
+    """Return a descriptor that is not the CCCD."""
+    desc = Mock(spec=BleakGATTDescriptor)
+    desc.uuid = "00002901-0000-1000-8000-00805f9b34fb"
+    return desc
+
+
+_GATT_CALLS: list[
+    tuple[str, Callable[[bleak.BleakClient], Coroutine[Any, Any, Any]]]
+] = [
+    ("read_gatt_char", lambda client: client.read_gatt_char(_gatt_char())),
+    ("write_gatt_char", lambda client: client.write_gatt_char(_gatt_char(), b"\x01")),
+    (
+        "read_gatt_descriptor",
+        lambda client: client.read_gatt_descriptor(_gatt_descriptor()),
+    ),
+    (
+        "write_gatt_descriptor",
+        lambda client: client.write_gatt_descriptor(_gatt_descriptor(), b"\x01"),
+    ),
+    ("start_notify", lambda client: client.start_notify(_gatt_char(), Mock())),
+    ("stop_notify", lambda client: client.stop_notify(_gatt_char())),
+]
+
+
 @pytest.mark.asyncio
 @pytest.mark.usefixtures("two_adapters", "enable_bluetooth", "install_bleak_catcher")
+@pytest.mark.parametrize(
+    "gatt_call", [pytest.param(call, id=name) for name, call in _GATT_CALLS]
+)
 async def test_bluez_drop_during_gatt_poll_fails_with_bleak_error(
     mock_bluez_client: type[FakeBlueZClient],
+    gatt_call: Callable[[bleak.BleakClient], Coroutine[Any, Any, Any]],
 ) -> None:
-    """A drop under a polling GATT read fails it with BleakError, then releases."""
+    """A GATT call polling on a bus released under it fails with BleakError."""
     _, cancel_hci0, cancel_hci1 = _generate_scanners_with_fake_devices()
-    await _connect_bluez_wrapper()
+    client = await _connect_bluez_wrapper()
     (backend,) = mock_bluez_client.instances
 
-    with patch("habluetooth.wrappers._BLUEZ_BUS_RELEASE_DELAY", 0.05):
-        read = asyncio.create_task(backend.read_gatt_char())
-        await asyncio.sleep(0.015)  # the read is now sleeping between polls
-        backend.drop()
-        with pytest.raises(BleakError, match="NotConnected"):
-            await read
-        assert backend.disconnect_calls == 0  # the release waits out the read
-
-        await asyncio.sleep(0.06)
-        await _run_pending_release()
+    call = asyncio.create_task(gatt_call(client))
+    await backend.in_call.wait()  # the call is now waiting on BlueZ
+    backend.drop()
+    await _run_pending_release()  # released at once, under the waiting call
     assert not backend.bus_open
+    with pytest.raises(BleakError, match="device disconnected") as exc_info:
+        await call
+    # Polling calls trip the bus assert; notify calls awaiting a reply get
+    # EOFError when the bus closes.
+    assert isinstance(exc_info.value.__cause__, AssertionError | EOFError)
     assert backend.disconnect_calls == 1
+
+    cancel_hci0()
+    cancel_hci1()
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("two_adapters", "enable_bluetooth", "install_bleak_catcher")
+async def test_bluez_drop_during_gatt_poll_under_optimize(
+    mock_bluez_client: type[FakeBlueZClient],
+) -> None:
+    """Under python -O the released bus fails with AttributeError; it is mapped."""
+    _, cancel_hci0, cancel_hci1 = _generate_scanners_with_fake_devices()
+    client = await _connect_bluez_wrapper()
+    (backend,) = mock_bluez_client.instances
+    backend.optimized = True
+
+    call = asyncio.create_task(client.read_gatt_char(_gatt_char()))
+    await backend.in_call.wait()
+    backend.drop()
+    await _run_pending_release()
+
+    with pytest.raises(BleakError, match="device disconnected") as exc_info:
+        await call
+    assert isinstance(exc_info.value.__cause__, AttributeError)
+    assert exc_info.value.__cause__.obj is None
+
+    cancel_hci0()
+    cancel_hci1()
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("two_adapters", "enable_bluetooth", "install_bleak_catcher")
+async def test_bluez_unrelated_assertion_error_propagates(
+    mock_bluez_client: type[FakeBlueZClient],
+) -> None:
+    """An AssertionError from a backend that was not released is not masked."""
+    _, cancel_hci0, cancel_hci1 = _generate_scanners_with_fake_devices()
+    client = await _connect_bluez_wrapper()
+    (backend,) = mock_bluez_client.instances
+    backend.bus_open = False  # trips the fake's assert without any release
+
+    with pytest.raises(AssertionError):
+        await client.read_gatt_char(_gatt_char())
+    assert backend.disconnect_calls == 0
+
+    cancel_hci0()
+    cancel_hci1()
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("two_adapters", "enable_bluetooth", "install_bleak_catcher")
+async def test_bluez_unrelated_attribute_error_after_release_propagates(
+    mock_bluez_client: type[FakeBlueZClient],
+) -> None:
+    """An AttributeError that is not the released bus is not masked."""
+    _, cancel_hci0, cancel_hci1 = _generate_scanners_with_fake_devices()
+    client = await _connect_bluez_wrapper()
+    (backend,) = mock_bluez_client.instances
+
+    async def _buggy() -> bytearray:
+        backend.in_call.set()
+        await backend.bus_closed.wait()
+        msg = "typo"
+        raise AttributeError(msg, name="typo", obj=object())
+
+    backend._poll = _buggy  # type: ignore[method-assign]
+    call = asyncio.create_task(client.read_gatt_char(_gatt_char()))
+    await backend.in_call.wait()
+    backend.drop()
+    await _run_pending_release()
+
+    with pytest.raises(AttributeError, match="typo"):
+        await call
+
+    cancel_hci0()
+    cancel_hci1()
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("two_adapters", "enable_bluetooth", "install_bleak_catcher")
+async def test_bluez_gatt_call_on_connected_device_succeeds(
+    mock_bluez_client: type[FakeBlueZClient],
+) -> None:
+    """GATT calls on a healthy link pass straight through to the backend."""
+    _, cancel_hci0, cancel_hci1 = _generate_scanners_with_fake_devices()
+    client = await _connect_bluez_wrapper()
+    (backend,) = mock_bluez_client.instances
+
+    async def _done(*args: Any, **kwargs: Any) -> bytearray:
+        return bytearray(b"\x2a")
+
+    backend._poll = _done  # type: ignore[method-assign]
+    backend._await_reply = _done  # type: ignore[method-assign, assignment]
+    for _, gatt_call in _GATT_CALLS:
+        await gatt_call(client)
+    assert await client.read_gatt_char(_gatt_char()) == bytearray(b"\x2a")
 
     cancel_hci0()
     cancel_hci1()
