@@ -211,6 +211,38 @@ class HaScannerMgmt(BaseHaScanner):
         elif not await mgmt.stop_discovery(idx):
             _LOGGER.warning("%s: failed to stop mgmt discovery", self.name)
 
+    def _async_on_discovering(self, discovering: bool) -> None:
+        """
+        Start the next discovery window when the kernel ends one.
+
+        mgmt Start Discovery runs a single LE window (about 10 s), then the
+        kernel stops discovery and sends MGMT_EV_DISCOVERING. bluetoothd starts
+        discovery again at that point; without this, active scanning stayed
+        off until the watchdog restarted it about two minutes later.
+        """
+        if (
+            discovering
+            or not self._started
+            or self.current_mode is not BluetoothScanningMode.ACTIVE
+            or self._start_stop_lock.locked()
+        ):
+            # A start, stop or restart holding the lock settles discovery
+            # itself.
+            return
+        self._create_background_task(self._async_resume_discovery())
+
+    async def _async_resume_discovery(self) -> None:
+        """Start discovery again under the start/stop lock."""
+        async with self._start_stop_lock:
+            if not self._started:
+                return
+            idx = self.adapter_idx
+            mgmt = get_manager().get_bluez_mgmt_ctl()
+            # start_discovery counts BUSY (already running) as started.
+            self.scanning = (
+                idx is not None and mgmt is not None and await mgmt.start_discovery(idx)
+            )
+
     def _async_scanner_watchdog(self) -> None:
         """Restart discovery if the adapter has gone quiet."""
         if not self._async_watchdog_triggered():

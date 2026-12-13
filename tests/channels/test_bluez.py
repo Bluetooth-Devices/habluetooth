@@ -67,6 +67,7 @@ class MockHaScanner(HaScanner):
         self.connectable = True
         # Mock the method that will be called
         self._async_on_raw_advertisement: Any = Mock()
+        self._async_on_discovering: Any = Mock()
 
 
 @pytest.fixture
@@ -1979,6 +1980,15 @@ async def test_stop_discovery_busy_is_not_success() -> None:
 
 
 @pytest.mark.asyncio
+async def test_stop_discovery_rejected_means_already_stopped() -> None:
+    """REJECTED on stop means the kernel window already ended: stopped."""
+    mgmt_ctl, mock_protocol = _mgmt_ctl_with_mock_protocol()
+    mock_protocol.command_response = _stub_command_response(0x0B)
+
+    assert await mgmt_ctl.stop_discovery(0) is True
+
+
+@pytest.mark.asyncio
 async def test_discovery_command_timeout() -> None:
     """A command whose response never arrives times out and reports failure."""
     mgmt_ctl, mock_protocol = _mgmt_ctl_with_mock_protocol()
@@ -2721,3 +2731,29 @@ async def test_user_reply_rejects_out_of_range_passkey() -> None:
         is False
     )
     mock_protocol._write_to_socket.assert_not_called()
+
+
+@pytest.mark.parametrize(("flag", "expected"), [(b"\x00", False), (b"\x01", True)])
+def test_data_received_discovering_event(
+    event_loop: asyncio.AbstractEventLoop,
+    mock_scanner: MockHaScanner,
+    flag: bytes,
+    expected: bool,
+) -> None:
+    """MGMT_EV_DISCOVERING reaches the scanner of its controller."""
+    other = MockHaScanner()
+    protocol = BluetoothMGMTProtocol(
+        event_loop.create_future(),
+        {0: mock_scanner, 1: other},
+        Mock(),
+        Mock(return_value=False),
+        Mock(),
+        {},
+    )
+    # address type LE (0x06), then the discovering flag; then a frame for an
+    # unknown controller and a truncated one, both ignored.
+    protocol.data_received(b"\x13\x00\x00\x00\x02\x00\x06" + flag)
+    protocol.data_received(b"\x13\x00\x05\x00\x02\x00\x06" + flag)
+    protocol.data_received(b"\x13\x00\x00\x00\x01\x00\x06")
+    mock_scanner._async_on_discovering.assert_called_once_with(expected)
+    other._async_on_discovering.assert_not_called()

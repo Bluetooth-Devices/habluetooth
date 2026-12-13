@@ -62,6 +62,10 @@ IO_CAPABILITY_NO_INPUT_NO_OUTPUT = 0x03
 MGMT_EV_CMD_COMPLETE = 0x0001
 MGMT_EV_CMD_STATUS = 0x0002
 MGMT_EV_NEW_LONG_TERM_KEY = 0x000A
+# Discovery started or stopped on a controller, by any mgmt client. The kernel
+# ends LE discovery after one window (about 10 s), so this is how a client
+# learns that it has to start discovery again.
+MGMT_EV_DISCOVERING = 0x0013
 MGMT_EV_USER_CONFIRM_REQUEST = 0x000F
 MGMT_EV_USER_PASSKEY_REQUEST = 0x0010
 MGMT_EV_AUTH_FAILED = 0x0011
@@ -80,6 +84,9 @@ MGMT_STATUS_SUCCESS = 0x00
 # device-found events are still delivered to every open socket, so we treat it
 # as success for our purposes.
 MGMT_STATUS_BUSY = 0x0A
+# Rejected: for Stop Discovery, discovery was not running (the kernel window
+# already ended), so the stop has nothing left to do.
+MGMT_STATUS_REJECTED = 0x0B
 # Not Powered, Invalid Index and Permission Denied are used by the capability
 # check, see MGMTBluetoothCtl._has_mgmt_capabilities_from_status.
 MGMT_STATUS_NOT_POWERED = 0x0F
@@ -431,6 +438,15 @@ class BluetoothMGMTProtocol:
                                 header[9 : self._pos] if param_len > 3 else b""
                             )
                             future.set_result((status, response_data))
+                self._remove_from_buffer()
+                continue
+            elif event_code == MGMT_EV_DISCOVERING:
+                # Params: address type (1 byte), discovering (1 byte).
+                if (
+                    param_len >= 2
+                    and (scanner := self._scanners.get(controller_idx)) is not None
+                ):
+                    scanner._async_on_discovering(header[7] != 0)
                 self._remove_from_buffer()
                 continue
             elif event_code == MGMT_EV_NEW_LONG_TERM_KEY:
@@ -841,14 +857,19 @@ class MGMTBluetoothCtl:
         """
         Stop LE discovery on an adapter over the management socket.
 
-        Only MGMT_STATUS_SUCCESS means discovery actually stopped. Unlike start,
-        a BUSY status here means the kernel did NOT stop discovery (e.g. another
-        mgmt client is still discovering), so it is not treated as success.
+        MGMT_STATUS_SUCCESS means discovery stopped, and REJECTED means it was
+        not running (the kernel window had already ended), so both count as
+        stopped. Unlike start, a BUSY status here means the kernel did NOT stop
+        discovery (e.g. another mgmt client is still discovering), so it is not
+        treated as success.
         """
         result = await self._send_command_await(
             MGMT_OP_STOP_DISCOVERY, adapter_idx, DISCOVERY_PACK(SCAN_TYPE_LE)
         )
-        if _command_succeeded(result):
+        if result is not None and result[0] in (
+            MGMT_STATUS_SUCCESS,
+            MGMT_STATUS_REJECTED,
+        ):
             return True
         # Best-effort cleanup on a shared socket, so this stays at debug, but
         # log the no-response case too for parity with the other wrappers.

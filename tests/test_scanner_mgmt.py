@@ -589,3 +589,89 @@ async def test_slot_limit_zero_when_adapter_unregistered() -> None:
     scanner = _scanner()
     assert scanner._slot_limit() == 0
     assert scanner._can_connect() is True
+
+
+# -- discovery windows ---------------------------------------------------
+async def _drain_background(scanner: HaScannerMgmt) -> None:
+    for task in list(scanner._background_tasks):
+        await task
+
+
+async def test_discovery_restarts_when_the_kernel_window_ends(
+    use_mgmt: FakeMgmt,
+) -> None:
+    """Active discovery starts the next window when the kernel ends one."""
+    scanner = _scanner(BluetoothScanningMode.ACTIVE)
+    scanner.async_setup()
+    await scanner.async_start()
+    scanner._async_on_discovering(True)
+    await _drain_background(scanner)
+    assert use_mgmt.started == [_ADAPTER_IDX]
+    for _ in range(3):
+        scanner._async_on_discovering(False)
+        await _drain_background(scanner)
+    assert use_mgmt.started == [_ADAPTER_IDX] * 4
+    assert scanner.scanning is True
+    await scanner.async_stop()
+    scanner._async_on_discovering(False)
+    await _drain_background(scanner)
+    assert use_mgmt.started == [_ADAPTER_IDX] * 4
+
+
+async def test_discovery_restart_failure_clears_scanning(use_mgmt: FakeMgmt) -> None:
+    """A failed restart leaves the scanner not scanning for the watchdog."""
+    scanner = _scanner(BluetoothScanningMode.ACTIVE)
+    scanner.async_setup()
+    await scanner.async_start()
+    use_mgmt.start_ok = False
+    scanner._async_on_discovering(False)
+    await _drain_background(scanner)
+    assert scanner.scanning is False
+    await scanner.async_stop()
+
+
+async def test_discovery_restart_without_mgmt_clears_scanning(
+    use_mgmt: FakeMgmt,
+) -> None:
+    """If the mgmt controller is gone by then, the scanner is not scanning."""
+    scanner = _scanner(BluetoothScanningMode.ACTIVE)
+    scanner.async_setup()
+    await scanner.async_start()
+    scanner._async_on_discovering(False)
+    with patch.object(get_manager(), "get_bluez_mgmt_ctl", return_value=None):
+        await _drain_background(scanner)
+    assert scanner.scanning is False
+    scanner._unsetup()
+
+
+async def test_discovery_restart_skipped_when_stopped_while_pending(
+    use_mgmt: FakeMgmt,
+) -> None:
+    """A stop that runs before a queued restart wins."""
+    scanner = _scanner(BluetoothScanningMode.ACTIVE)
+    scanner.async_setup()
+    await scanner.async_start()
+    scanner._async_on_discovering(False)
+    await scanner.async_stop()
+    await _drain_background(scanner)
+    assert use_mgmt.started == [_ADAPTER_IDX]
+
+
+async def test_discovery_event_ignored_in_passive_mode_and_during_restart(
+    use_mgmt: FakeMgmt,
+) -> None:
+    """Passive monitors and a start/stop holding the lock need no restart."""
+    passive = _scanner(BluetoothScanningMode.PASSIVE)
+    passive.async_setup()
+    await passive.async_start()
+    passive._async_on_discovering(False)
+    assert not passive._background_tasks
+    await passive.async_stop()
+
+    active = _scanner(BluetoothScanningMode.ACTIVE)
+    active.async_setup()
+    await active.async_start()
+    async with active._start_stop_lock:
+        active._async_on_discovering(False)
+        assert not active._background_tasks
+    await active.async_stop()

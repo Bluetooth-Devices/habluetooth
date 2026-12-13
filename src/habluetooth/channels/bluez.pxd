@@ -10,6 +10,7 @@ cdef unsigned short MGMT_OP_GET_CONNECTIONS
 cdef unsigned short MGMT_OP_LOAD_CONN_PARAM
 cdef unsigned short MGMT_EV_CMD_COMPLETE
 cdef unsigned short MGMT_EV_CMD_STATUS
+cdef unsigned short MGMT_EV_DISCOVERING
 
 cdef class BluetoothMGMTProtocol:
 
