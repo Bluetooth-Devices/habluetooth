@@ -52,7 +52,7 @@ if TYPE_CHECKING:
     from bleak.backends.device import BLEDevice
     from bleak.backends.scanner import AdvertisementData
 
-    from .channels.bluez import LongTermKey
+    from .channels.bluez import LongTermKey, MGMTBluetoothCtl
     from .const import CALLBACK_TYPE
 
 _LOGGER = logging.getLogger(__name__)
@@ -124,6 +124,9 @@ class HaScannerMgmt(BaseHaScanner):
         # the restart would run after the stop and resurrect discovery, so the
         # restart consults it before re-issuing the command.
         self._started = False
+        # Set when the kernel ends a discovery window while the start/stop
+        # lock is held, so a start in flight can open the next window.
+        self._discovery_window_ended = False
         self._monitor_handle: int | None = None
         self._connections: set[str] = set()
         self._background_tasks: set[asyncio.Task[Any]] = set()
@@ -162,7 +165,7 @@ class HaScannerMgmt(BaseHaScanner):
             raise ScannerStartError(msg)
         mode = _resolve_radio_mode(self.requested_mode or BluetoothScanningMode.PASSIVE)
         if mode is BluetoothScanningMode.ACTIVE:
-            if not await mgmt.start_discovery(idx):
+            if not await self._async_start_discovery_window(mgmt, idx):
                 msg = f"{self.name}: failed to start mgmt discovery"
                 raise ScannerStartError(msg)
         else:
@@ -220,16 +223,33 @@ class HaScannerMgmt(BaseHaScanner):
         discovery again at that point; without this, active scanning stayed
         off until the watchdog restarted it about two minutes later.
         """
+        if self._start_stop_lock.locked():
+            # A start, stop or restart is in flight. Remember a window end so
+            # a start in flight opens the next window once it returns; a stop
+            # clears _started, so nothing is resumed after it.
+            self._discovery_window_ended = not discovering
+            return
         if (
             discovering
             or not self._started
             or self.current_mode is not BluetoothScanningMode.ACTIVE
-            or self._start_stop_lock.locked()
         ):
-            # A start, stop or restart holding the lock settles discovery
-            # itself.
             return
+        self.scanning = False
         self._create_background_task(self._async_resume_discovery())
+
+    async def _async_start_discovery_window(
+        self, mgmt: MGMTBluetoothCtl, idx: int
+    ) -> bool:
+        """Start discovery, and the next window if this one already ended."""
+        self._discovery_window_ended = False
+        # start_discovery counts BUSY (already running) as started, and a
+        # window that was already running can end before it returns.
+        if not await mgmt.start_discovery(idx):
+            return False
+        if self._discovery_window_ended:
+            self._create_background_task(self._async_resume_discovery())
+        return True
 
     async def _async_resume_discovery(self) -> None:
         """Start discovery again under the start/stop lock."""
@@ -238,10 +258,18 @@ class HaScannerMgmt(BaseHaScanner):
                 return
             idx = self.adapter_idx
             mgmt = get_manager().get_bluez_mgmt_ctl()
-            # start_discovery counts BUSY (already running) as started.
-            self.scanning = (
-                idx is not None and mgmt is not None and await mgmt.start_discovery(idx)
-            )
+            if (
+                idx is None
+                or mgmt is None
+                or not await self._async_start_discovery_window(mgmt, idx)
+            ):
+                _LOGGER.debug(
+                    "%s: failed to start the next discovery window", self.name
+                )
+                self.scanning = False
+                return
+            # A connection in progress keeps scanning paused (see connecting()).
+            self.scanning = not self._connecting
 
     def _async_scanner_watchdog(self) -> None:
         """Restart discovery if the adapter has gone quiet."""

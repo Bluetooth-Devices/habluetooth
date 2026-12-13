@@ -592,6 +592,11 @@ async def test_slot_limit_zero_when_adapter_unregistered() -> None:
 
 
 # -- discovery windows ---------------------------------------------------
+def _scanning(scanner: HaScannerMgmt) -> bool:
+    """Read scanning without mypy narrowing it across awaits."""
+    return scanner.scanning
+
+
 async def _drain_background(scanner: HaScannerMgmt) -> None:
     for task in list(scanner._background_tasks):
         await task
@@ -675,3 +680,71 @@ async def test_discovery_event_ignored_in_passive_mode_and_during_restart(
         active._async_on_discovering(False)
         assert not active._background_tasks
     await active.async_stop()
+
+
+async def test_window_end_during_a_start_opens_the_next_window(
+    use_mgmt: FakeMgmt,
+) -> None:
+    """A window that ends before a BUSY start returns is not lost."""
+    scanner = _scanner(BluetoothScanningMode.ACTIVE)
+    scanner.async_setup()
+    start_discovery = use_mgmt.start_discovery
+
+    async def _window_ends_before_reply(idx: int) -> bool:
+        if not use_mgmt.started:
+            scanner._async_on_discovering(False)
+        return await start_discovery(idx)
+
+    with patch.object(use_mgmt, "start_discovery", _window_ends_before_reply):
+        await scanner.async_start()
+        await _drain_background(scanner)
+    assert use_mgmt.started == [_ADAPTER_IDX, _ADAPTER_IDX]
+    assert scanner.scanning is True
+    await scanner.async_stop()
+
+
+async def test_window_end_during_a_stop_resumes_nothing(use_mgmt: FakeMgmt) -> None:
+    """The window end our own stop causes does not start discovery again."""
+    scanner = _scanner(BluetoothScanningMode.ACTIVE)
+    scanner.async_setup()
+    await scanner.async_start()
+    stop_discovery = use_mgmt.stop_discovery
+
+    async def _window_ends_on_stop(idx: int) -> bool:
+        scanner._async_on_discovering(False)
+        return await stop_discovery(idx)
+
+    with patch.object(use_mgmt, "stop_discovery", _window_ends_on_stop):
+        await scanner.async_stop()
+    await _drain_background(scanner)
+    assert use_mgmt.started == [_ADAPTER_IDX]
+
+
+async def test_window_end_clears_scanning_until_discovery_restarts(
+    use_mgmt: FakeMgmt,
+) -> None:
+    """The scanner is not reported as scanning between windows."""
+    scanner = _scanner(BluetoothScanningMode.ACTIVE)
+    scanner.async_setup()
+    await scanner.async_start()
+    scanner._async_on_discovering(False)
+    assert _scanning(scanner) is False
+    await _drain_background(scanner)
+    assert _scanning(scanner) is True
+    await scanner.async_stop()
+
+
+async def test_window_restart_keeps_scanning_paused_while_connecting(
+    use_mgmt: FakeMgmt,
+) -> None:
+    """A restart during a connection leaves scanning paused until it ends."""
+    scanner = _scanner(BluetoothScanningMode.ACTIVE)
+    scanner.async_setup()
+    await scanner.async_start()
+    with scanner.connecting():
+        scanner._async_on_discovering(False)
+        await _drain_background(scanner)
+        assert use_mgmt.started == [_ADAPTER_IDX, _ADAPTER_IDX]
+        assert _scanning(scanner) is False
+    assert _scanning(scanner) is True
+    await scanner.async_stop()
