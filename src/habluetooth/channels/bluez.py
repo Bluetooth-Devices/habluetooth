@@ -62,13 +62,11 @@ IO_CAPABILITY_NO_INPUT_NO_OUTPUT = 0x03
 MGMT_EV_CMD_COMPLETE = 0x0001
 MGMT_EV_CMD_STATUS = 0x0002
 MGMT_EV_NEW_LONG_TERM_KEY = 0x000A
-# Discovery started or stopped on a controller, by any mgmt client. The kernel
-# ends LE discovery after one window (about 10 s), so this is how a client
-# learns that it has to start discovery again.
-MGMT_EV_DISCOVERING = 0x0013
 MGMT_EV_USER_CONFIRM_REQUEST = 0x000F
 MGMT_EV_USER_PASSKEY_REQUEST = 0x0010
 MGMT_EV_AUTH_FAILED = 0x0011
+# Discovery started or stopped on a controller, by any mgmt client.
+MGMT_EV_DISCOVERING = 0x0013
 MGMT_OP_USER_CONFIRM_REPLY = 0x001C
 MGMT_OP_USER_CONFIRM_NEG_REPLY = 0x001D
 MGMT_OP_USER_PASSKEY_REPLY = 0x001E

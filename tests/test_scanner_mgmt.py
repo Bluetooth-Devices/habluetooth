@@ -614,6 +614,8 @@ async def test_discovery_restarts_when_the_kernel_window_ends(
     assert use_mgmt.started == [_ADAPTER_IDX]
     for _ in range(3):
         scanner._async_on_discovering(False)
+        # Not scanning between the window end and the restart.
+        assert _scanning(scanner) is False
         await _drain_background(scanner)
     assert use_mgmt.started == [_ADAPTER_IDX] * 4
     assert scanner.scanning is True
@@ -662,24 +664,16 @@ async def test_discovery_restart_skipped_when_stopped_while_pending(
     assert use_mgmt.started == [_ADAPTER_IDX]
 
 
-async def test_discovery_event_ignored_in_passive_mode_and_during_restart(
-    use_mgmt: FakeMgmt,
-) -> None:
-    """Passive monitors and a start/stop holding the lock need no restart."""
-    passive = _scanner(BluetoothScanningMode.PASSIVE)
-    passive.async_setup()
-    await passive.async_start()
-    passive._async_on_discovering(False)
-    assert not passive._background_tasks
-    await passive.async_stop()
-
-    active = _scanner(BluetoothScanningMode.ACTIVE)
-    active.async_setup()
-    await active.async_start()
-    async with active._start_stop_lock:
-        active._async_on_discovering(False)
-        assert not active._background_tasks
-    await active.async_stop()
+async def test_discovery_event_ignored_in_passive_mode(use_mgmt: FakeMgmt) -> None:
+    """A passive monitor does not use discovery windows."""
+    scanner = _scanner(BluetoothScanningMode.PASSIVE)
+    scanner.async_setup()
+    await scanner.async_start()
+    scanner._async_on_discovering(False)
+    await _drain_background(scanner)
+    assert use_mgmt.started == []
+    assert scanner.scanning is True
+    await scanner.async_stop()
 
 
 async def test_window_end_during_a_start_opens_the_next_window(
@@ -718,20 +712,6 @@ async def test_window_end_during_a_stop_resumes_nothing(use_mgmt: FakeMgmt) -> N
         await scanner.async_stop()
     await _drain_background(scanner)
     assert use_mgmt.started == [_ADAPTER_IDX]
-
-
-async def test_window_end_clears_scanning_until_discovery_restarts(
-    use_mgmt: FakeMgmt,
-) -> None:
-    """The scanner is not reported as scanning between windows."""
-    scanner = _scanner(BluetoothScanningMode.ACTIVE)
-    scanner.async_setup()
-    await scanner.async_start()
-    scanner._async_on_discovering(False)
-    assert _scanning(scanner) is False
-    await _drain_background(scanner)
-    assert _scanning(scanner) is True
-    await scanner.async_stop()
 
 
 async def test_window_restart_keeps_scanning_paused_while_connecting(

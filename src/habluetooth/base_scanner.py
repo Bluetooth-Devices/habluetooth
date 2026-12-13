@@ -615,12 +615,7 @@ class BaseHaScanner:
         self._previous_service_info[address] = info
 
     def _async_on_discovering(self, discovering: bool) -> None:
-        """
-        Handle the kernel starting or stopping discovery on this adapter.
-
-        Called by the mgmt side channel. Scanners that drive mgmt discovery
-        themselves override this; the others ignore it.
-        """
+        """Handle mgmt discovery starting or stopping; only HaScannerMgmt cares."""
 
     def _async_on_raw_advertisement(
         self,
