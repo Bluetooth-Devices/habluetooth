@@ -5,14 +5,21 @@ from __future__ import annotations
 import asyncio
 import errno
 import logging
+import os
 import re
+import socket
+import sys
+import tempfile
+from contextlib import AsyncExitStack
 from typing import TYPE_CHECKING, Any
-from unittest.mock import ANY, Mock, patch
+from unittest.mock import ANY, AsyncMock, Mock, patch
 
 import pytest
 from btsocket.btmgmt_socket import BluetoothSocketError
 
+from habluetooth.channels import bluez as bluez_module
 from habluetooth.channels.bluez import (
+    COMMAND_HEADER_PACK,
     CONN_PARAM_ENOMEM_WARN_INTERVAL,
     IO_CAPABILITY_NO_INPUT_NO_OUTPUT,
     MGMT_OP_ADD_ADV_PATTERNS_MONITOR,
@@ -53,11 +60,20 @@ from habluetooth.const import (
     ConnectParams,
 )
 from habluetooth.scanner_bleak import HaScanner
+from tests.channels.mgmt_helpers import (
+    FrameSocket,
+    device_found_frame,
+    feed,
+    make_protocol,
+    start_socket_reader,
+)
 
 if TYPE_CHECKING:
     from collections.abc import Callable
 
     from habluetooth.base_scanner import BaseHaScanner
+
+    DgramPair = Callable[[], tuple[socket.socket, socket.socket]]
 
 
 class MockHaScanner(HaScanner):
@@ -74,110 +90,525 @@ class MockHaScanner(HaScanner):
 
 
 @pytest.fixture
-def event_loop():
-    """Create and manage event loop for tests."""
-    loop = asyncio.new_event_loop()
-    yield loop
-    loop.close()
-
-
-@pytest.fixture
 def mock_scanner() -> MockHaScanner:
     """Create a mock scanner for testing."""
     return MockHaScanner()
 
 
-@pytest.fixture
-def mock_transport() -> Mock:
-    """Create a mock transport."""
-    transport = Mock()
-    transport.write = Mock()
-    # Create a mock socket for direct writes
-    mock_socket = Mock()
-    mock_socket.send = Mock(return_value=6)  # Default to successful send
-    transport.get_extra_info = Mock(return_value=mock_socket)
-    return transport
+# cdef globals in bluez.pxd, so the compiled module does not export them.
+_MGMT_EV_CMD_COMPLETE = 0x0001
+_MGMT_OP_LOAD_CONN_PARAM = 0x0035
 
 
-def test_connection_made(
-    event_loop: asyncio.AbstractEventLoop, mock_transport: Mock
-) -> None:
-    """Test connection_made sets up the protocol correctly."""
-    future = event_loop.create_future()
-    scanners: dict[int, BaseHaScanner] = {}
-    on_connection_lost = Mock()
-
-    is_shutting_down = Mock(return_value=False)
-    mock_sock = Mock()
-    protocol = BluetoothMGMTProtocol(
-        future, scanners, on_connection_lost, is_shutting_down, mock_sock, {}
+def _cmd_complete(opcode: int, controller_idx: int, status: int = 0) -> bytes:
+    """Build one MGMT_EV_CMD_COMPLETE frame with no response parameters."""
+    return COMMAND_HEADER_PACK(_MGMT_EV_CMD_COMPLETE, controller_idx, 3) + bytes(
+        (opcode & 0xFF, opcode >> 8, status)
     )
-    protocol.connection_made(mock_transport)
-
-    assert protocol.transport is mock_transport
-    assert future.done()
-    assert future.result() is None
 
 
-def test_connection_lost(
-    event_loop: asyncio.AbstractEventLoop, mock_transport: Mock
-) -> None:
-    """Test connection_lost handles disconnection."""
-    future = event_loop.create_future()
-    scanners: dict[int, BaseHaScanner] = {}
-    on_connection_lost = Mock()
+def _load_conn_param_complete(controller_idx: int) -> bytes:
+    """Build a successful MGMT_OP_LOAD_CONN_PARAM completion."""
+    return _cmd_complete(_MGMT_OP_LOAD_CONN_PARAM, controller_idx)
 
-    is_shutting_down = Mock(return_value=False)
-    mock_sock = Mock()
-    protocol = BluetoothMGMTProtocol(
-        future, scanners, on_connection_lost, is_shutting_down, mock_sock, {}
+
+def _loaded_count(caplog: pytest.LogCaptureFixture) -> int:
+    """Count the LOAD_CONN_PARAM completions the protocol has handled."""
+    return sum(
+        "Connection parameters loaded successfully" in record.getMessage()
+        for record in caplog.records
     )
-    protocol.connection_made(mock_transport)
 
-    # Test with exception
-    protocol.connection_lost(Exception("Test error"))
-    assert protocol.transport is None
+
+_needs_unix_dgram = pytest.mark.skipif(
+    sys.platform == "win32", reason="AF_UNIX datagram socketpair is POSIX only"
+)
+
+# Compiled POSIX builds register the C reader; everything else socket.recv.
+_C_READER = bluez_module.__file__.endswith((".so", ".pyd")) and sys.platform != "win32"
+
+
+def _started_protocol(
+    messages: list[bytes | BaseException],
+    on_connection_lost: Mock | None = None,
+    scanners: dict[int, BaseHaScanner] | None = None,
+) -> tuple[BluetoothMGMTProtocol, FrameSocket, Mock]:
+    """Return a reading protocol whose socket.recv reader yields ``messages``."""
+    sock = FrameSocket(messages)
+    protocol = make_protocol(scanners, on_connection_lost=on_connection_lost, sock=sock)
+    mock_loop = Mock()
+    protocol.start_reading(mock_loop)
+    return protocol, sock, mock_loop
+
+
+def _socket_protocol(
+    dgram_pair: DgramPair,
+    on_connection_lost: Mock | None = None,
+    scanners: dict[int, BaseHaScanner] | None = None,
+) -> tuple[BluetoothMGMTProtocol, socket.socket, socket.socket, Callable[[], None]]:
+    """Return a protocol reading a real datagram socket, and its registered reader."""
+    ours, peer = dgram_pair()
+    ours.setblocking(False)
+    protocol = make_protocol(scanners, on_connection_lost=on_connection_lost, sock=ours)
+    return protocol, ours, peer, start_socket_reader(protocol)
+
+
+def test_start_reading() -> None:
+    """Test start_reading registers the one reader for the build and connects."""
+    protocol, sock, mock_loop = _started_protocol([])
+
+    assert protocol.connected is True
+    expected = protocol._read_ready_c if _C_READER else protocol._read_ready_py
+    mock_loop.add_reader.assert_called_once_with(7, expected)
+    assert sock.recv_calls == 0
+
+
+def test_read_ready_drains_queued_messages(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """Test one wake-up handles every queued message until the socket is empty."""
+    caplog.set_level(logging.DEBUG)
+    protocol, sock, _ = _started_protocol(
+        [
+            _load_conn_param_complete(0),
+            _load_conn_param_complete(1),
+            _load_conn_param_complete(2),
+        ]
+    )
+
+    protocol._read_ready_py()
+
+    assert _loaded_count(caplog) == 3
+    assert sock.recv_calls == 4
+    assert protocol.connected is True
+
+
+def test_read_ready_is_bounded_per_wake_up(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """Test a wake-up reads at most 64 messages and leaves the rest queued."""
+    caplog.set_level(logging.DEBUG)
+    protocol, sock, _ = _started_protocol([_load_conn_param_complete(0)] * 70)
+
+    protocol._read_ready_py()
+    assert sock.recv_calls == 64
+    assert _loaded_count(caplog) == 64
+
+    protocol._read_ready_py()
+    assert sock.recv_calls == 71
+    assert _loaded_count(caplog) == 70
+    assert protocol.connected is True
+
+
+def test_read_ready_empty_socket() -> None:
+    """Test an empty socket ends the wake-up without side effects."""
+    on_connection_lost = Mock()
+    protocol, sock, mock_loop = _started_protocol([], on_connection_lost)
+
+    protocol._read_ready_py()
+
+    assert sock.recv_calls == 1
+    assert protocol.connected is True
+    mock_loop.remove_reader.assert_not_called()
+    on_connection_lost.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    ("message", "log_text"),
+    [
+        pytest.param(b"", "Bluetooth management socket connection closed", id="eof"),
+        pytest.param(
+            OSError("Network is down"),
+            "Bluetooth management socket connection lost: Network is down",
+            id="oserror",
+        ),
+    ],
+)
+def test_read_ready_connection_lost(
+    message: bytes | BaseException,
+    log_text: str,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """Test EOF or a read error closes the socket once and reports the loss."""
+    on_connection_lost = Mock()
+    protocol, sock, mock_loop = _started_protocol(
+        [_load_conn_param_complete(0), message], on_connection_lost
+    )
+
+    protocol._read_ready_py()
+
+    assert protocol.connected is False
+    mock_loop.remove_reader.assert_called_once_with(7)
+    assert sock.closed is True
+    on_connection_lost.assert_called_once()
+    assert log_text in caplog.text
+
+    # A stale wake-up or a second failure must not tear down twice.
+    protocol._fail(None)
+    protocol.close()
+    mock_loop.remove_reader.assert_called_once()
     on_connection_lost.assert_called_once()
 
 
+def test_read_ready_processing_error_closes(
+    mock_scanner: MockHaScanner, caplog: pytest.LogCaptureFixture
+) -> None:
+    """Test an error while handling an event drops the connection to reset it."""
+    on_connection_lost = Mock()
+    mock_scanner._async_on_raw_advertisement.side_effect = RuntimeError("broke")
+    protocol, sock, mock_loop = _started_protocol(
+        [device_found_frame(), _load_conn_param_complete(0)],
+        on_connection_lost,
+        {0: mock_scanner},
+    )
+
+    protocol._read_ready_py()
+
+    assert "Failed to process Bluetooth management event" in caplog.text
+    assert protocol.connected is False
+    mock_loop.remove_reader.assert_called_once_with(7)
+    assert sock.closed is True
+    on_connection_lost.assert_called_once()
+    assert sock.recv_calls == 1
+
+
+def test_protocol_close_is_idempotent() -> None:
+    """Test close removes the reader and closes the socket exactly once."""
+    on_connection_lost = Mock()
+    protocol, sock, mock_loop = _started_protocol([], on_connection_lost)
+
+    assert protocol.close() is True
+    assert protocol.close() is False
+
+    assert protocol.connected is False
+    mock_loop.remove_reader.assert_called_once_with(7)
+    assert sock.closed is True
+    on_connection_lost.assert_not_called()
+
+
+def test_read_ready_ignores_malformed_messages(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """Test a short or mis-sized message is skipped without dropping the socket."""
+    caplog.set_level(logging.DEBUG)
+    on_connection_lost = Mock()
+    valid = _load_conn_param_complete(0)
+    protocol, _, mock_loop = _started_protocol(
+        [
+            b"\x01\x00\x00",  # shorter than a header
+            valid[:-1],  # header claims more parameters than arrived
+            valid + b"\x00",  # trailing byte past the claimed parameters
+            valid,
+        ],
+        on_connection_lost,
+    )
+
+    protocol._read_ready_py()
+
+    assert _loaded_count(caplog) == 1
+    assert caplog.text.count("Ignoring malformed Bluetooth management message") == 3
+    assert protocol.connected is True
+    mock_loop.remove_reader.assert_not_called()
+    on_connection_lost.assert_not_called()
+
+
+@pytest.mark.parametrize("monitor_handle", [None, 1])
+def test_truncated_device_found_is_dropped(
+    mock_scanner: MockHaScanner,
+    monitor_handle: int | None,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """Test a device-found event too short for its fixed fields is ignored."""
+    protocol = make_protocol({0: mock_scanner})
+    frame = device_found_frame(ad_data=b"", monitor_handle=monitor_handle)
+    # Drop the last fixed byte and fix up the header's parameter length.
+    truncated = COMMAND_HEADER_PACK(frame[0], 0, len(frame) - 7) + frame[6:-1]
+
+    feed(protocol, truncated, device_found_frame(monitor_handle=monitor_handle))
+
+    mock_scanner._async_on_raw_advertisement.assert_called_once()
+    assert [r.levelno for r in caplog.records if "malformed" in r.getMessage()] == [
+        logging.WARNING
+    ]
+
+
+def test_device_cache_reuses_address_and_details(mock_scanner: MockHaScanner) -> None:
+    """Test repeat advertisements reuse one address string and details dict."""
+    protocol = make_protocol({0: mock_scanner})
+    other = device_found_frame("11:22:33:44:55:66")
+
+    feed(protocol, device_found_frame(), device_found_frame(rssi=-70), other)
+
+    first, second, third = mock_scanner._async_on_raw_advertisement.call_args_list
+    assert first.args[0] == second.args[0] == "AA:BB:CC:DD:EE:FF"
+    assert first.args[0] is second.args[0]
+    assert first.args[3] is second.args[3]
+    assert first.args[3] == make_bluez_details("AA:BB:CC:DD:EE:FF", "hci0")
+    assert third.args[0] == "11:22:33:44:55:66"
+    assert third.args[3] == make_bluez_details("11:22:33:44:55:66", "hci0")
+
+
+def test_device_cache_keeps_address_types_apart(mock_scanner: MockHaScanner) -> None:
+    """Test one address seen as public and random gets the matching details."""
+    protocol = make_protocol({0: mock_scanner})
+    public = device_found_frame(address_type=BDADDR_LE_PUBLIC)
+    random = device_found_frame(address_type=BDADDR_LE_RANDOM)
+
+    feed(protocol, public, random, public, random)
+
+    details = [c.args[3] for c in mock_scanner._async_on_raw_advertisement.mock_calls]
+    expected_public = make_bluez_details("AA:BB:CC:DD:EE:FF", "hci0", BDADDR_LE_PUBLIC)
+    expected_random = make_bluez_details("AA:BB:CC:DD:EE:FF", "hci0", BDADDR_LE_RANDOM)
+    assert details == [expected_public, expected_random] * 2
+    assert details[0] is details[2]
+    assert details[1] is details[3]
+
+
+def test_device_cache_skips_controller_index_past_key_width(
+    mock_scanner: MockHaScanner,
+) -> None:
+    """Test a controller index too wide for the cache key is parsed uncached."""
+    protocol = make_protocol({0x8000: mock_scanner})
+    frame = device_found_frame(controller_idx=0x8000)
+
+    feed(protocol, frame, frame)
+
+    first, second = mock_scanner._async_on_raw_advertisement.call_args_list
+    assert first.args[0] == second.args[0] == "AA:BB:CC:DD:EE:FF"
+    assert first.args[3] == make_bluez_details("AA:BB:CC:DD:EE:FF", "hci0")
+
+
+def test_device_cache_follows_adapter_and_is_bounded(
+    mock_scanner: MockHaScanner,
+) -> None:
+    """Test a new adapter rebuilds the details and a full cache starts over."""
+    protocol = make_protocol({0: mock_scanner})
+    feed(protocol, device_found_frame())
+    mock_scanner.adapter = "hci9"
+    feed(protocol, device_found_frame())
+    assert mock_scanner._async_on_raw_advertisement.call_args.args[3] == (
+        make_bluez_details("AA:BB:CC:DD:EE:FF", "hci9")
+    )
+
+    frames = [
+        device_found_frame(f"00:00:00:00:{idx >> 8:02X}:{idx & 0xFF:02X}")
+        for idx in range(1100)
+    ]
+    for start in range(0, len(frames), 64):
+        feed(protocol, *frames[start : start + 64])
+    assert mock_scanner._async_on_raw_advertisement.call_count == 1102
+    assert mock_scanner._async_on_raw_advertisement.call_args.args[0] == (
+        "00:00:00:00:04:4B"
+    )
+
+
+@_needs_unix_dgram
+def test_socket_reader_stops_when_empty(
+    dgram_pair: DgramPair, caplog: pytest.LogCaptureFixture
+) -> None:
+    """Test the registered reader drains a real socket until it is empty."""
+    caplog.set_level(logging.DEBUG)
+    on_connection_lost = Mock()
+    protocol, _, peer, reader = _socket_protocol(dgram_pair, on_connection_lost)
+    for idx in range(3):
+        peer.send(_load_conn_param_complete(idx))
+
+    reader()
+    reader()  # Nothing queued: ends without side effects.
+
+    assert _loaded_count(caplog) == 3
+    assert protocol.connected is True
+    on_connection_lost.assert_not_called()
+    protocol.close()
+
+
+@_needs_unix_dgram
+def test_socket_reader_is_bounded_per_wake_up(
+    dgram_pair: DgramPair, caplog: pytest.LogCaptureFixture
+) -> None:
+    """Test the registered reader stops after 64 messages per wake-up."""
+    caplog.set_level(logging.DEBUG)
+    protocol, ours, peer, reader = _socket_protocol(dgram_pair)
+    ours.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 1 << 20)
+    peer.setsockopt(socket.SOL_SOCKET, socket.SO_SNDBUF, 1 << 20)
+    for _ in range(70):
+        peer.send(_load_conn_param_complete(0))
+
+    reader()
+    assert _loaded_count(caplog) == 64
+    reader()
+    assert _loaded_count(caplog) == 70
+    protocol.close()
+
+
+@_needs_unix_dgram
+def test_socket_reader_parses_device_found(
+    dgram_pair: DgramPair, mock_scanner: MockHaScanner
+) -> None:
+    """Test the registered reader delivers advertisements as exact bytes."""
+    protocol, _, peer, reader = _socket_protocol(dgram_pair, None, {0: mock_scanner})
+    peer.send(device_found_frame())
+    peer.send(device_found_frame(rssi=16, ad_data=b"\x03\x03\x0f\x18"))
+    peer.send(b"\x01\x00")  # malformed: skipped
+
+    with patch("habluetooth.channels.bluez.monotonic_time_coarse", return_value=1.0):
+        reader()
+
+    calls = mock_scanner._async_on_raw_advertisement.call_args_list
+    details = make_bluez_details("AA:BB:CC:DD:EE:FF", "hci0")
+    assert [c.args for c in calls] == [
+        ("AA:BB:CC:DD:EE:FF", -60, b"\x02\x01\x06", details, 1.0),
+        ("AA:BB:CC:DD:EE:FF", 16, b"\x03\x03\x0f\x18", details, 1.0),
+    ]
+    assert all(type(c.args[2]) is bytes for c in calls)
+    assert protocol.connected is True
+    protocol.close()
+
+
+@_needs_unix_dgram
+def test_socket_reader_processing_error_closes(
+    dgram_pair: DgramPair, mock_scanner: MockHaScanner
+) -> None:
+    """Test a raising handler on the registered reader drops the connection."""
+    on_connection_lost = Mock()
+    mock_scanner._async_on_raw_advertisement.side_effect = RuntimeError("broke")
+    protocol, ours, peer, reader = _socket_protocol(
+        dgram_pair, on_connection_lost, {0: mock_scanner}
+    )
+    peer.send(device_found_frame())
+
+    reader()
+
+    assert protocol.connected is False
+    assert ours.fileno() == -1
+    on_connection_lost.assert_called_once()
+
+
+@_needs_unix_dgram
+def test_socket_reader_eof(dgram_pair: DgramPair) -> None:
+    """Test a zero-length read from a real socket is treated as EOF."""
+    on_connection_lost = Mock()
+    protocol, ours, peer, reader = _socket_protocol(dgram_pair, on_connection_lost)
+    peer.send(b"")
+
+    reader()
+
+    assert protocol.connected is False
+    on_connection_lost.assert_called_once()
+    assert ours.fileno() == -1
+
+
+@_needs_unix_dgram
+def test_socket_reader_error(
+    dgram_pair: DgramPair, caplog: pytest.LogCaptureFixture
+) -> None:
+    """Test a read error on a real socket reports the errno and tears down once."""
+    on_connection_lost = Mock()
+    protocol, ours, _, reader = _socket_protocol(dgram_pair, on_connection_lost)
+    with tempfile.TemporaryFile() as not_a_socket:
+        # Swap a regular file in under the socket's fd so the next read fails.
+        os.dup2(not_a_socket.fileno(), ours.fileno())
+        reader()
+
+    assert protocol.connected is False
+    on_connection_lost.assert_called_once()
+    assert (
+        f"Bluetooth management socket connection lost: [Errno {errno.ENOTSOCK}]"
+        in caplog.text
+    )
+
+
+@_needs_unix_dgram
+@pytest.mark.asyncio
+async def test_mgmt_socket_end_to_end(dgram_pair: DgramPair) -> None:
+    """Test queued replies on a real socket resolve their commands; close is clean."""
+    ours, peer = dgram_pair()
+    ctl = MGMTBluetoothCtl(5.0, {})
+    try:
+        with patch("habluetooth.channels.bluez.btmgmt_socket.open", return_value=ours):
+            await ctl._establish_connection()
+        protocol = ctl.protocol
+        assert protocol is not None
+
+        async with AsyncExitStack() as stack:
+            futures = [
+                await stack.enter_async_context(
+                    protocol.command_response(MGMT_OP_START_DISCOVERY, idx)
+                )
+                for idx in range(3)
+            ]
+            for idx in range(3):
+                peer.send(_cmd_complete(MGMT_OP_START_DISCOVERY, idx, status=idx))
+            async with asyncio.timeout(5):
+                results = await asyncio.gather(*futures)
+
+        assert results == [(0, b""), (1, b""), (2, b"")]
+        ctl.close()
+        assert protocol.connected is False
+        assert ours.fileno() == -1
+    finally:
+        ctl.close()
+
+
+@_needs_unix_dgram
+@pytest.mark.asyncio
+async def test_mgmt_socket_eof_reconnects(dgram_pair: DgramPair) -> None:
+    """Test a zero-length read on a real socket closes it and reconnects."""
+    first, first_peer = dgram_pair()
+    second, _ = dgram_pair()
+    reopened = asyncio.Event()
+    sockets = iter((first, second))
+
+    def _open() -> socket.socket:
+        sock = next(sockets)
+        if sock is second:
+            reopened.set()
+        return sock
+
+    ctl = MGMTBluetoothCtl(5.0, {})
+    try:
+        with patch("habluetooth.channels.bluez.btmgmt_socket.open", side_effect=_open):
+            await ctl._establish_connection()
+            first_protocol = ctl.protocol
+            ctl._reconnect_task = asyncio.create_task(ctl.reconnect_task())
+            first_peer.send(b"")
+            async with asyncio.timeout(5):
+                await reopened.wait()
+
+        assert first_protocol is not None
+        assert first_protocol.connected is False
+        assert first.fileno() == -1
+        assert ctl.sock is second
+        assert ctl.protocol is not first_protocol
+        assert ctl.protocol is not None
+        assert ctl.protocol.connected is True
+
+        reconnect = ctl._reconnect_task
+        ctl.close()
+        with pytest.raises(asyncio.CancelledError):
+            await reconnect
+        assert second.fileno() == -1
+    finally:
+        ctl.close()
+
+
 def test_connection_lost_no_exception(
-    event_loop: asyncio.AbstractEventLoop,
-    mock_transport: Mock,
     caplog: pytest.LogCaptureFixture,
 ) -> None:
     """Test connection_lost without exception."""
-    future = event_loop.create_future()
-    scanners: dict[int, BaseHaScanner] = {}
     on_connection_lost = Mock()
+    protocol = make_protocol(on_connection_lost=on_connection_lost)
 
-    is_shutting_down = Mock(return_value=False)
-    mock_sock = Mock()
-    protocol = BluetoothMGMTProtocol(
-        future, scanners, on_connection_lost, is_shutting_down, mock_sock, {}
-    )
-    protocol.connection_made(mock_transport)
-
-    # Test without exception
     protocol.connection_lost(None)
+
     assert "Bluetooth management socket connection closed" in caplog.text
+    on_connection_lost.assert_called_once()
 
 
 @pytest.mark.parametrize("address_type", [BDADDR_LE_PUBLIC, BDADDR_LE_RANDOM])
-def test_data_received_device_found(
-    event_loop: asyncio.AbstractEventLoop,
-    mock_scanner: MockHaScanner,
-    address_type: int,
-) -> None:
-    """Test data_received handles DEVICE_FOUND event."""
-    future = event_loop.create_future()
-    scanners: dict[int, BaseHaScanner] = {0: mock_scanner}
-    on_connection_lost = Mock()
-
-    is_shutting_down = Mock(return_value=False)
-    mock_sock = Mock()
-    protocol = BluetoothMGMTProtocol(
-        future, scanners, on_connection_lost, is_shutting_down, mock_sock, {}
-    )
+def test_frame_device_found(mock_scanner: MockHaScanner, address_type: int) -> None:
+    """Test the reader handles DEVICE_FOUND event."""
+    protocol = make_protocol({0: mock_scanner})
 
     # Create a DEVICE_FOUND event (event_code 0x0012). Header layout is
     # event_code (2), controller_idx (2), param_len (2); params layout
@@ -197,7 +628,7 @@ def test_data_received_device_found(
     params += len(ad_data).to_bytes(2, "little")  # ad_data_len
     params += ad_data
 
-    protocol.data_received(header + params)
+    feed(protocol, header + params)
 
     expected_address = bytes_mac_to_str(b"\xaa\xbb\xcc\xdd\xee\xff")
     mock_scanner._async_on_raw_advertisement.assert_called_once_with(
@@ -221,18 +652,14 @@ def test_data_received_device_found(
         (b"\xff", -1),  # -1
     ],
 )
-def test_data_received_device_found_rssi_int8_conversion(
-    event_loop: asyncio.AbstractEventLoop,
+def test_frame_device_found_rssi_int8_conversion(
     mock_scanner: MockHaScanner,
     rssi_byte: bytes,
     expected_rssi: int,
 ) -> None:
     """The raw rssi byte must be decoded as a signed int8 (0x80 -> -128)."""
-    future = event_loop.create_future()
     scanners: dict[int, BaseHaScanner] = {0: mock_scanner}
-    protocol = BluetoothMGMTProtocol(
-        future, scanners, Mock(), Mock(return_value=False), Mock(), {}
-    )
+    protocol = make_protocol(scanners)
 
     ad_data = b"\x02\x01\x06"
     param_len = 6 + 1 + 1 + 4 + 2 + len(ad_data)
@@ -248,7 +675,7 @@ def test_data_received_device_found_rssi_int8_conversion(
     params += len(ad_data).to_bytes(2, "little")  # ad_data_len
     params += ad_data
 
-    protocol.data_received(header + params)
+    feed(protocol, header + params)
 
     expected_address = bytes_mac_to_str(b"\xaa\xbb\xcc\xdd\xee\xff")
     mock_scanner._async_on_raw_advertisement.assert_called_once_with(
@@ -260,19 +687,9 @@ def test_data_received_device_found_rssi_int8_conversion(
     )
 
 
-def test_data_received_adv_monitor_device_found(
-    event_loop: asyncio.AbstractEventLoop, mock_scanner: MockHaScanner
-) -> None:
-    """Test data_received handles ADV_MONITOR_DEVICE_FOUND event."""
-    future = event_loop.create_future()
-    scanners: dict[int, BaseHaScanner] = {0: mock_scanner}
-    on_connection_lost = Mock()
-
-    is_shutting_down = Mock(return_value=False)
-    mock_sock = Mock()
-    protocol = BluetoothMGMTProtocol(
-        future, scanners, on_connection_lost, is_shutting_down, mock_sock, {}
-    )
+def test_frame_adv_monitor_device_found(mock_scanner: MockHaScanner) -> None:
+    """Test the reader handles ADV_MONITOR_DEVICE_FOUND event."""
+    protocol = make_protocol({0: mock_scanner})
 
     # Create an ADV_MONITOR_DEVICE_FOUND event (event_code 0x002F)
     # Has 2 extra bytes at the beginning of params
@@ -291,7 +708,7 @@ def test_data_received_adv_monitor_device_found(
     params += len(ad_data).to_bytes(2, "little")
     params += ad_data
 
-    protocol.data_received(header + params)
+    feed(protocol, header + params)
 
     expected_address = bytes_mac_to_str(b"\xaa\xbb\xcc\xdd\xee\xff")
     mock_scanner._async_on_raw_advertisement.assert_called_once_with(
@@ -303,20 +720,11 @@ def test_data_received_adv_monitor_device_found(
     )
 
 
-def test_data_received_cmd_complete_success(
-    event_loop: asyncio.AbstractEventLoop,
+def test_frame_cmd_complete_success(
     caplog: pytest.LogCaptureFixture,
 ) -> None:
-    """Test data_received handles successful MGMT_EV_CMD_COMPLETE."""
-    future = event_loop.create_future()
-    scanners: dict[int, BaseHaScanner] = {}
-    on_connection_lost = Mock()
-
-    is_shutting_down = Mock(return_value=False)
-    mock_sock = Mock()
-    protocol = BluetoothMGMTProtocol(
-        future, scanners, on_connection_lost, is_shutting_down, mock_sock, {}
-    )
+    """Test the reader handles successful MGMT_EV_CMD_COMPLETE."""
+    protocol = make_protocol()
 
     # Create a CMD_COMPLETE event for LOAD_CONN_PARAM
     header = b"\x01\x00"  # MGMT_EV_CMD_COMPLETE
@@ -326,25 +734,16 @@ def test_data_received_cmd_complete_success(
     params = b"\x35\x00"  # opcode = MGMT_OP_LOAD_CONN_PARAM
     params += b"\x00"  # status = 0 (success)
 
-    protocol.data_received(header + params)
+    feed(protocol, header + params)
 
     assert "Connection parameters loaded successfully" in caplog.text
 
 
-def test_data_received_cmd_complete_failure(
-    event_loop: asyncio.AbstractEventLoop,
+def test_frame_cmd_complete_failure(
     caplog: pytest.LogCaptureFixture,
 ) -> None:
-    """Test data_received handles failed MGMT_EV_CMD_COMPLETE."""
-    future = event_loop.create_future()
-    scanners: dict[int, BaseHaScanner] = {}
-    on_connection_lost = Mock()
-
-    is_shutting_down = Mock(return_value=False)
-    mock_sock = Mock()
-    protocol = BluetoothMGMTProtocol(
-        future, scanners, on_connection_lost, is_shutting_down, mock_sock, {}
-    )
+    """Test the reader handles failed MGMT_EV_CMD_COMPLETE."""
+    protocol = make_protocol()
 
     # Create a CMD_COMPLETE event with failure
     header = b"\x01\x00"  # MGMT_EV_CMD_COMPLETE
@@ -354,24 +753,14 @@ def test_data_received_cmd_complete_failure(
     params = b"\x35\x00"  # opcode = MGMT_OP_LOAD_CONN_PARAM
     params += b"\x0c"  # status = 12 (Not Supported)
 
-    protocol.data_received(header + params)
+    feed(protocol, header + params)
 
     assert "Failed to load conn params: status=12" in caplog.text
 
 
-def test_data_received_cmd_status(
-    event_loop: asyncio.AbstractEventLoop, caplog: pytest.LogCaptureFixture
-) -> None:
-    """Test data_received handles MGMT_EV_CMD_STATUS."""
-    future = event_loop.create_future()
-    scanners: dict[int, BaseHaScanner] = {}
-    on_connection_lost = Mock()
-
-    is_shutting_down = Mock(return_value=False)
-    mock_sock = Mock()
-    protocol = BluetoothMGMTProtocol(
-        future, scanners, on_connection_lost, is_shutting_down, mock_sock, {}
-    )
+def test_frame_cmd_status(caplog: pytest.LogCaptureFixture) -> None:
+    """Test the reader handles MGMT_EV_CMD_STATUS."""
+    protocol = make_protocol()
 
     # Create a CMD_STATUS event
     header = b"\x02\x00"  # MGMT_EV_CMD_STATUS
@@ -381,221 +770,16 @@ def test_data_received_cmd_status(
     params = b"\x35\x00"  # opcode = MGMT_OP_LOAD_CONN_PARAM
     params += b"\x01"  # status = 1 (Unknown Command)
 
-    protocol.data_received(header + params)
+    feed(protocol, header + params)
 
     assert "Failed to load conn params: status=1" in caplog.text
 
 
-def test_data_received_partial_data(
-    event_loop: asyncio.AbstractEventLoop, mock_scanner: MockHaScanner
-) -> None:
-    """Test data_received handles partial data correctly."""
-    future = event_loop.create_future()
-    scanners: dict[int, BaseHaScanner] = {0: mock_scanner}
-    on_connection_lost = Mock()
-
-    is_shutting_down = Mock(return_value=False)
-    mock_sock = Mock()
-    protocol = BluetoothMGMTProtocol(
-        future, scanners, on_connection_lost, is_shutting_down, mock_sock, {}
-    )
-
-    # Create a DEVICE_FOUND event but send it in chunks
-    ad_data = b"\x02\x01\x06"
-    param_len = 6 + 1 + 1 + 4 + 2 + len(ad_data)
-
-    full_data = b"\x12\x00\x00\x00" + param_len.to_bytes(2, "little")
-    full_data += b"\xaa\xbb\xcc\xdd\xee\xff\x01\xc8\x00\x00\x00\x00"
-    full_data += len(ad_data).to_bytes(2, "little") + ad_data
-
-    # Send header first
-    protocol.data_received(full_data[:6])
-    mock_scanner._async_on_raw_advertisement.assert_not_called()
-
-    # Send rest of data
-    protocol.data_received(full_data[6:])
-    mock_scanner._async_on_raw_advertisement.assert_called_once()
-
-
-def test_data_received_partial_data_split_in_params(
-    event_loop: asyncio.AbstractEventLoop, mock_scanner: MockHaScanner
-) -> None:
-    """Test data_received handles data split in the middle of params."""
-    future = event_loop.create_future()
-    scanners: dict[int, BaseHaScanner] = {0: mock_scanner}
-    on_connection_lost = Mock()
-
-    is_shutting_down = Mock(return_value=False)
-    mock_sock = Mock()
-    protocol = BluetoothMGMTProtocol(
-        future, scanners, on_connection_lost, is_shutting_down, mock_sock, {}
-    )
-
-    # Create a DEVICE_FOUND event
-    ad_data = b"\x02\x01\x06\x03\xff\x00\x01"  # Longer ad data
-    param_len = 6 + 1 + 1 + 4 + 2 + len(ad_data)
-
-    full_data = b"\x12\x00\x00\x00" + param_len.to_bytes(2, "little")
-    full_data += b"\xaa\xbb\xcc\xdd\xee\xff\x01\xc8\x00\x00\x00\x00"
-    full_data += len(ad_data).to_bytes(2, "little") + ad_data
-
-    # Split in the middle of the address
-    protocol.data_received(full_data[:10])  # Header + part of address
-    mock_scanner._async_on_raw_advertisement.assert_not_called()
-
-    # Send rest of data
-    protocol.data_received(full_data[10:])
-    expected_address = bytes_mac_to_str(b"\xaa\xbb\xcc\xdd\xee\xff")
-    mock_scanner._async_on_raw_advertisement.assert_called_once_with(
-        expected_address,
-        -56,
-        ad_data,
-        make_bluez_details(expected_address, "hci0"),
-        ANY,
-    )
-
-
-def test_data_received_multiple_small_chunks(
-    event_loop: asyncio.AbstractEventLoop, mock_scanner: MockHaScanner
-) -> None:
-    """Test data_received handles data sent in many small chunks."""
-    future = event_loop.create_future()
-    scanners: dict[int, BaseHaScanner] = {0: mock_scanner}
-    on_connection_lost = Mock()
-
-    is_shutting_down = Mock(return_value=False)
-    mock_sock = Mock()
-    protocol = BluetoothMGMTProtocol(
-        future, scanners, on_connection_lost, is_shutting_down, mock_sock, {}
-    )
-
-    # Create a DEVICE_FOUND event
-    ad_data = b"\x02\x01\x06"
-    param_len = 6 + 1 + 1 + 4 + 2 + len(ad_data)
-
-    full_data = b"\x12\x00\x00\x00" + param_len.to_bytes(2, "little")
-    full_data += b"\xaa\xbb\xcc\xdd\xee\xff\x01\xc8\x00\x00\x00\x00"
-    full_data += len(ad_data).to_bytes(2, "little") + ad_data
-
-    # Send data byte by byte
-    for i in range(len(full_data)):
-        protocol.data_received(full_data[i : i + 1])
-        if i < len(full_data) - 1:
-            mock_scanner._async_on_raw_advertisement.assert_not_called()
-
-    # After all bytes are sent, callback should be called once
-    mock_scanner._async_on_raw_advertisement.assert_called_once()
-
-
-def test_data_received_multiple_events_in_one_chunk(
-    event_loop: asyncio.AbstractEventLoop,
-    mock_scanner: Mock,
+def test_frame_cmd_complete_different_opcode(
     caplog: pytest.LogCaptureFixture,
 ) -> None:
-    """Test data_received handles multiple events in one data chunk."""
-    future = event_loop.create_future()
-    scanners: dict[int, BaseHaScanner] = {0: mock_scanner}
-    on_connection_lost = Mock()
-
-    is_shutting_down = Mock(return_value=False)
-    mock_sock = Mock()
-    protocol = BluetoothMGMTProtocol(
-        future, scanners, on_connection_lost, is_shutting_down, mock_sock, {}
-    )
-
-    # Create two events: a DEVICE_FOUND and a CMD_COMPLETE
-    ad_data = b"\x02\x01\x06"
-    param_len1 = 6 + 1 + 1 + 4 + 2 + len(ad_data)
-
-    event1 = b"\x12\x00\x00\x00" + param_len1.to_bytes(2, "little")
-    event1 += b"\xaa\xbb\xcc\xdd\xee\xff\x01\xc8\x00\x00\x00\x00"
-    event1 += len(ad_data).to_bytes(2, "little") + ad_data
-
-    event2 = b"\x01\x00\x00\x00\x03\x00"  # CMD_COMPLETE header
-    event2 += b"\x35\x00\x00"  # LOAD_CONN_PARAM success
-
-    # Send both events in one chunk
-    protocol.data_received(event1 + event2)
-
-    # Both events should be processed
-    mock_scanner._async_on_raw_advertisement.assert_called_once()
-    assert "Connection parameters loaded successfully" in caplog.text
-
-
-def test_data_received_partial_then_multiple_events(
-    event_loop: asyncio.AbstractEventLoop, mock_scanner: MockHaScanner
-) -> None:
-    """Test partial data followed by multiple complete events."""
-    future = event_loop.create_future()
-    scanners: dict[int, BaseHaScanner] = {0: mock_scanner}
-    on_connection_lost = Mock()
-
-    is_shutting_down = Mock(return_value=False)
-    mock_sock = Mock()
-    protocol = BluetoothMGMTProtocol(
-        future, scanners, on_connection_lost, is_shutting_down, mock_sock, {}
-    )
-
-    # First event (DEVICE_FOUND)
-    ad_data1 = b"\x02\x01\x06"
-    param_len1 = 6 + 1 + 1 + 4 + 2 + len(ad_data1)
-    event1 = b"\x12\x00\x00\x00" + param_len1.to_bytes(2, "little")
-    event1 += b"\x11\x22\x33\x44\x55\x66\x01\xc8\x00\x00\x00\x00"
-    event1 += len(ad_data1).to_bytes(2, "little") + ad_data1
-
-    # Second event (ADV_MONITOR_DEVICE_FOUND)
-    ad_data2 = b"\x03\xff\x00\x01"
-    param_len2 = 2 + 6 + 1 + 1 + 4 + 2 + len(ad_data2)
-    event2 = b"\x2f\x00\x00\x00" + param_len2.to_bytes(2, "little")
-    event2 += b"\x00\x00"  # Extra 2 bytes
-    event2 += b"\x77\x88\x99\xaa\xbb\xcc\x02\x64\x00\x00\x00\x00"
-    event2 += len(ad_data2).to_bytes(2, "little") + ad_data2
-
-    # Send partial first event
-    protocol.data_received(event1[:15])
-    mock_scanner._async_on_raw_advertisement.assert_not_called()
-
-    # Send rest of first event + second event
-    protocol.data_received(event1[15:] + event2)
-
-    # Both callbacks should be called
-    assert mock_scanner._async_on_raw_advertisement.call_count == 2
-    calls = mock_scanner._async_on_raw_advertisement.call_args_list
-
-    # First call
-    first_address = bytes_mac_to_str(b"\x11\x22\x33\x44\x55\x66")
-    assert calls[0][0] == (
-        first_address,
-        -56,
-        ad_data1,
-        make_bluez_details(first_address, "hci0"),
-        ANY,
-    )
-
-    # Second call
-    second_address = bytes_mac_to_str(b"\x77\x88\x99\xaa\xbb\xcc")
-    assert calls[1][0] == (
-        second_address,
-        100,
-        ad_data2,
-        make_bluez_details(second_address, "hci0", BDADDR_LE_RANDOM),
-        ANY,
-    )
-
-
-def test_data_received_cmd_complete_different_opcode(
-    event_loop: asyncio.AbstractEventLoop, caplog: pytest.LogCaptureFixture
-) -> None:
-    """Test data_received handles CMD_COMPLETE for different opcodes."""
-    future = event_loop.create_future()
-    scanners: dict[int, BaseHaScanner] = {}
-    on_connection_lost = Mock()
-
-    is_shutting_down = Mock(return_value=False)
-    mock_sock = Mock()
-    protocol = BluetoothMGMTProtocol(
-        future, scanners, on_connection_lost, is_shutting_down, mock_sock, {}
-    )
+    """Test the reader handles CMD_COMPLETE for different opcodes."""
+    protocol = make_protocol()
 
     # Create a CMD_COMPLETE event for a different opcode (e.g., 0x0004 - Add UUID)
     header = b"\x01\x00"  # MGMT_EV_CMD_COMPLETE
@@ -605,25 +789,17 @@ def test_data_received_cmd_complete_different_opcode(
     params = b"\x04\x00"  # opcode = 0x0004 (not MGMT_OP_LOAD_CONN_PARAM)
     params += b"\x00"  # status = 0 (success)
 
-    protocol.data_received(header + params)
+    feed(protocol, header + params)
 
     # Should not log anything about connection parameters
     assert "Connection parameters" not in caplog.text
 
 
-def test_data_received_cmd_status_different_opcode(
-    event_loop: asyncio.AbstractEventLoop, caplog: pytest.LogCaptureFixture
+def test_frame_cmd_status_different_opcode(
+    caplog: pytest.LogCaptureFixture,
 ) -> None:
-    """Test data_received handles CMD_STATUS for different opcodes."""
-    future = event_loop.create_future()
-    scanners: dict[int, BaseHaScanner] = {}
-    on_connection_lost = Mock()
-
-    is_shutting_down = Mock(return_value=False)
-    mock_sock = Mock()
-    protocol = BluetoothMGMTProtocol(
-        future, scanners, on_connection_lost, is_shutting_down, mock_sock, {}
-    )
+    """Test the reader handles CMD_STATUS for different opcodes."""
+    protocol = make_protocol()
 
     # Create a CMD_STATUS event for a different opcode
     header = b"\x02\x00"  # MGMT_EV_CMD_STATUS
@@ -633,25 +809,17 @@ def test_data_received_cmd_status_different_opcode(
     params = b"\x05\x00"  # opcode = 0x0005 (not MGMT_OP_LOAD_CONN_PARAM)
     params += b"\x01"  # status = 1 (failure)
 
-    protocol.data_received(header + params)
+    feed(protocol, header + params)
 
     # Should not log anything about connection parameters
     assert "conn params" not in caplog.text
 
 
-def test_data_received_cmd_complete_short_params(
-    event_loop: asyncio.AbstractEventLoop, caplog: pytest.LogCaptureFixture
+def test_frame_cmd_complete_short_params(
+    caplog: pytest.LogCaptureFixture,
 ) -> None:
-    """Test data_received handles CMD_COMPLETE with param_len < 3."""
-    future = event_loop.create_future()
-    scanners: dict[int, BaseHaScanner] = {}
-    on_connection_lost = Mock()
-
-    is_shutting_down = Mock(return_value=False)
-    mock_sock = Mock()
-    protocol = BluetoothMGMTProtocol(
-        future, scanners, on_connection_lost, is_shutting_down, mock_sock, {}
-    )
+    """Test the reader handles CMD_COMPLETE with param_len < 3."""
+    protocol = make_protocol()
 
     # Create a CMD_COMPLETE event with param_len < 3
     header = b"\x01\x00"  # MGMT_EV_CMD_COMPLETE
@@ -660,25 +828,15 @@ def test_data_received_cmd_complete_short_params(
 
     params = b"\x00\x00"  # Just 2 bytes
 
-    protocol.data_received(header + params)
+    feed(protocol, header + params)
 
     # Should not log anything (no opcode to check)
     assert "conn params" not in caplog.text
 
 
-def test_data_received_cmd_status_param_len_1(
-    event_loop: asyncio.AbstractEventLoop, caplog: pytest.LogCaptureFixture
-) -> None:
-    """Test data_received handles CMD_STATUS with param_len = 1."""
-    future = event_loop.create_future()
-    scanners: dict[int, BaseHaScanner] = {}
-    on_connection_lost = Mock()
-
-    is_shutting_down = Mock(return_value=False)
-    mock_sock = Mock()
-    protocol = BluetoothMGMTProtocol(
-        future, scanners, on_connection_lost, is_shutting_down, mock_sock, {}
-    )
+def test_frame_cmd_status_param_len_1(caplog: pytest.LogCaptureFixture) -> None:
+    """Test the reader handles CMD_STATUS with param_len = 1."""
+    protocol = make_protocol()
 
     # Create a CMD_STATUS event with param_len = 1
     header = b"\x02\x00"  # MGMT_EV_CMD_STATUS
@@ -687,48 +845,32 @@ def test_data_received_cmd_status_param_len_1(
 
     params = b"\x00"  # Just 1 byte
 
-    protocol.data_received(header + params)
+    feed(protocol, header + params)
 
     # Should not log anything (no opcode to check)
     assert "conn params" not in caplog.text
 
 
-def test_data_received_cmd_complete_param_len_0(
-    event_loop: asyncio.AbstractEventLoop, caplog: pytest.LogCaptureFixture
+def test_frame_cmd_complete_param_len_0(
+    caplog: pytest.LogCaptureFixture,
 ) -> None:
-    """Test data_received handles CMD_COMPLETE with param_len = 0."""
-    future = event_loop.create_future()
-    scanners: dict[int, BaseHaScanner] = {}
-    on_connection_lost = Mock()
-
-    is_shutting_down = Mock(return_value=False)
-    mock_sock = Mock()
-    protocol = BluetoothMGMTProtocol(
-        future, scanners, on_connection_lost, is_shutting_down, mock_sock, {}
-    )
+    """Test the reader handles CMD_COMPLETE with param_len = 0."""
+    protocol = make_protocol()
 
     # Create a CMD_COMPLETE event with param_len = 0
     header = b"\x01\x00"  # MGMT_EV_CMD_COMPLETE
     header += b"\x00\x00"  # controller_idx = 0
     header += b"\x00\x00"  # param_len = 0 (no params at all)
 
-    protocol.data_received(header)
+    feed(protocol, header)
 
     # Should not log anything (no opcode to check)
     assert "conn params" not in caplog.text
 
 
-def test_data_received_unknown_event(event_loop: asyncio.AbstractEventLoop) -> None:
-    """Test data_received ignores unknown events."""
-    future = event_loop.create_future()
-    scanners: dict[int, BaseHaScanner] = {}
-    on_connection_lost = Mock()
-
-    is_shutting_down = Mock(return_value=False)
-    mock_sock = Mock()
-    protocol = BluetoothMGMTProtocol(
-        future, scanners, on_connection_lost, is_shutting_down, mock_sock, {}
-    )
+def test_frame_unknown_event() -> None:
+    """Test the reader ignores unknown events."""
+    protocol = make_protocol()
 
     # Create an unknown event
     header = b"\xff\x00"  # Unknown event code
@@ -737,22 +879,12 @@ def test_data_received_unknown_event(event_loop: asyncio.AbstractEventLoop) -> N
     params = b"\x00\x00\x00\x00"
 
     # Should not raise any exception
-    protocol.data_received(header + params)
+    feed(protocol, header + params)
 
 
-def test_data_received_no_scanner_for_controller(
-    event_loop: asyncio.AbstractEventLoop,
-) -> None:
-    """Test data_received handles missing scanner gracefully."""
-    future = event_loop.create_future()
-    scanners: dict[int, BaseHaScanner] = {}  # No scanner for controller 0
-    on_connection_lost = Mock()
-
-    is_shutting_down = Mock(return_value=False)
-    mock_sock = Mock()
-    protocol = BluetoothMGMTProtocol(
-        future, scanners, on_connection_lost, is_shutting_down, mock_sock, {}
-    )
+def test_frame_no_scanner_for_controller() -> None:
+    """Test the reader handles missing scanner gracefully."""
+    protocol = make_protocol()  # No scanner for controller 0
 
     # Create a DEVICE_FOUND event for controller 0
     ad_data = b"\x02\x01\x06"
@@ -763,83 +895,116 @@ def test_data_received_no_scanner_for_controller(
     params += len(ad_data).to_bytes(2, "little") + ad_data
 
     # Should not raise any exception
-    protocol.data_received(header + params)
+    feed(protocol, header + params)
 
 
 @pytest.mark.asyncio
 async def test_setup_success() -> None:
-    """Test successful setup."""
+    """Test setup opens the socket non-blocking and registers its reader."""
     mock_sock = Mock()
-    mock_sock.fileno.return_value = 1  # Mock socket file descriptor
-    mock_protocol = Mock(spec=BluetoothMGMTProtocol)
-    mock_transport = Mock()
-    mock_protocol.transport = mock_transport
-
-    # Mock the future that gets created and set
+    mock_sock.fileno.return_value = 1
     loop = asyncio.get_running_loop()
-    mock_future = loop.create_future()
-
-    async def mock_create_connection(*args, **kwargs):
-        # Set the future result to simulate connection made
-        mock_future.set_result(None)
-        return mock_transport, mock_protocol
 
     with (
         patch("habluetooth.channels.bluez.btmgmt_socket.open", return_value=mock_sock),
-        patch.object(
-            asyncio.get_running_loop(),
-            "_create_connection_transport",
-            side_effect=mock_create_connection,
-        ),
-        patch.object(
-            asyncio.get_running_loop(),
-            "create_future",
-            side_effect=[
-                mock_future,
-                loop.create_future(),
-            ],  # First for connection, second for on_connection_lost
-        ),
-        patch.object(
-            MGMTBluetoothCtl,
-            "_check_capabilities",
-            return_value=True,  # Mock successful capability check
-        ),
+        patch.object(loop, "add_reader") as mock_add_reader,
+        patch.object(loop, "remove_reader") as mock_remove_reader,
+        patch.object(MGMTBluetoothCtl, "_check_capabilities", return_value=True),
     ):
         ctl = MGMTBluetoothCtl(5.0, {})
         await ctl.setup()
 
+        protocol = ctl.protocol
+        assert protocol is not None
         assert ctl.sock is mock_sock
-        assert ctl.protocol is mock_protocol
         assert ctl._reconnect_task is not None
+        mock_sock.setblocking.assert_called_once_with(False)
+        mock_add_reader.assert_called_once_with(
+            1, protocol._read_ready_c if _C_READER else protocol._read_ready_py
+        )
+        mock_remove_reader.assert_not_called()
 
-        # Clean up
-        ctl._reconnect_task.cancel()
+        ctl.close()
         with pytest.raises(asyncio.CancelledError):
             await ctl._reconnect_task
 
+        assert ctl.protocol is None
+        assert protocol.connected is False
+        mock_remove_reader.assert_called_once_with(1)
+        mock_sock.close.assert_called_once()
+
 
 @pytest.mark.asyncio
-async def test_setup_timeout() -> None:
-    """Test setup timeout."""
+async def test_establish_connection_failure_closes_socket() -> None:
+    """Test the socket is closed if its reader cannot be registered."""
     mock_sock = Mock()
-
-    async def slow_connect(*args, **kwargs):
-        await asyncio.sleep(10)
+    mock_sock.fileno.return_value = 1
+    loop = asyncio.get_running_loop()
 
     with (
         patch("habluetooth.channels.bluez.btmgmt_socket.open", return_value=mock_sock),
-        patch.object(
-            asyncio.get_running_loop(),
-            "_create_connection_transport",
-            side_effect=slow_connect,
-        ),
-        patch("habluetooth.channels.bluez.btmgmt_socket.close") as mock_close,
+        patch.object(loop, "add_reader", side_effect=OSError("bad fd")),
     ):
-        ctl = MGMTBluetoothCtl(0.1, {})
-        with pytest.raises(TimeoutError):
-            await ctl.setup()
+        ctl = MGMTBluetoothCtl(5.0, {})
+        with pytest.raises(OSError, match="bad fd"):
+            await ctl._establish_connection()
 
-        mock_close.assert_called_once_with(mock_sock)
+    assert ctl.protocol is None
+    assert ctl.sock is None
+    mock_sock.close.assert_called_once()
+
+
+@pytest.mark.asyncio
+async def test_establish_connection_failure_keeps_original_error() -> None:
+    """Test a failing close during setup cleanup does not hide the real error."""
+    mock_sock = Mock()
+    mock_sock.fileno.return_value = 1
+    mock_sock.close.side_effect = OSError("close failed")
+    loop = asyncio.get_running_loop()
+
+    with (
+        patch("habluetooth.channels.bluez.btmgmt_socket.open", return_value=mock_sock),
+        patch.object(loop, "add_reader", side_effect=ValueError("bad fd")),
+    ):
+        ctl = MGMTBluetoothCtl(5.0, {})
+        with pytest.raises(ValueError, match="bad fd"):
+            await ctl._establish_connection()
+
+
+@pytest.mark.asyncio
+async def test_reconnect_task_survives_unexpected_error(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """Test an unexpected reconnect error is logged with a traceback and retried."""
+    ctl = MGMTBluetoothCtl(5.0, {})
+    reconnected = asyncio.Event()
+    attempts = 0
+
+    async def mock_establish_connection() -> None:
+        nonlocal attempts
+        attempts += 1
+        if attempts == 1:
+            msg = "Invalid file descriptor: -1"
+            raise ValueError(msg)
+        ctl._on_connection_lost_future = asyncio.get_running_loop().create_future()
+        reconnected.set()
+
+    with (
+        patch.object(
+            ctl, "_establish_connection", side_effect=mock_establish_connection
+        ),
+        patch("habluetooth.channels.bluez.asyncio.sleep", AsyncMock()),
+    ):
+        task = asyncio.create_task(ctl.reconnect_task())
+        await asyncio.wait_for(reconnected.wait(), 1)
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+
+    (warning,) = [r for r in caplog.records if r.levelno == logging.WARNING]
+    assert "Invalid file descriptor" in warning.getMessage()
+    assert warning.exc_info is not None
+    assert "reconnected after 1 failed attempts" in caplog.text
 
 
 @pytest.mark.asyncio
@@ -847,8 +1012,7 @@ async def test_load_conn_params_fast() -> None:
     """Test loading fast connection parameters."""
     mock_sock = Mock()
     mock_protocol = Mock(spec=BluetoothMGMTProtocol)
-    mock_transport = Mock()
-    mock_protocol.transport = mock_transport
+    mock_protocol.connected = True
     # Mock the _write_to_socket method
     mock_protocol._write_to_socket = Mock()
 
@@ -889,8 +1053,7 @@ async def test_load_conn_params_medium() -> None:
     """Test loading medium connection parameters."""
     mock_sock = Mock()
     mock_protocol = Mock(spec=BluetoothMGMTProtocol)
-    mock_transport = Mock()
-    mock_protocol.transport = mock_transport
+    mock_protocol.connected = True
     # Mock the _write_to_socket method
     mock_protocol._write_to_socket = Mock()
 
@@ -942,8 +1105,7 @@ def test_load_conn_params_no_protocol(caplog: pytest.LogCaptureFixture) -> None:
 def test_load_conn_params_invalid_address(caplog: pytest.LogCaptureFixture) -> None:
     """Test load_conn_params with invalid MAC address."""
     mock_protocol = Mock(spec=BluetoothMGMTProtocol)
-    mock_transport = Mock()
-    mock_protocol.transport = mock_transport
+    mock_protocol.connected = True
 
     ctl = MGMTBluetoothCtl(5.0, {})
     ctl.protocol = mock_protocol
@@ -960,16 +1122,11 @@ def test_load_conn_params_invalid_address(caplog: pytest.LogCaptureFixture) -> N
     assert "Invalid MAC address: AA:BB" in caplog.text
 
 
-def test_load_conn_params_transport_error(caplog: pytest.LogCaptureFixture) -> None:
-    """Test load_conn_params with transport write error."""
+def test_load_conn_params_write_error(caplog: pytest.LogCaptureFixture) -> None:
+    """Test load_conn_params with a socket write error."""
     mock_protocol = Mock(spec=BluetoothMGMTProtocol)
-    mock_transport = Mock()
-    mock_socket = Mock()
-    mock_socket.send.side_effect = Exception("Transport error")
-    mock_transport.get_extra_info = Mock(return_value=mock_socket)
-    mock_protocol.transport = mock_transport
-    mock_protocol._sock = mock_socket
-    mock_protocol._write_to_socket = Mock(side_effect=Exception("Transport error"))
+    mock_protocol.connected = True
+    mock_protocol._write_to_socket = Mock(side_effect=Exception("Write error"))
 
     ctl = MGMTBluetoothCtl(5.0, {})
     ctl.protocol = mock_protocol
@@ -990,8 +1147,7 @@ async def test_load_conn_params_explicit() -> None:
     """Test loading explicit connection parameters."""
     mock_sock = Mock()
     mock_protocol = Mock(spec=BluetoothMGMTProtocol)
-    mock_transport = Mock()
-    mock_protocol.transport = mock_transport
+    mock_protocol.connected = True
     mock_protocol._write_to_socket = Mock()
 
     ctl = MGMTBluetoothCtl(5.0, {})
@@ -1047,8 +1203,7 @@ def test_load_conn_params_explicit_invalid_address(
 ) -> None:
     """Test load_conn_params_explicit with invalid MAC address."""
     mock_protocol = Mock(spec=BluetoothMGMTProtocol)
-    mock_transport = Mock()
-    mock_protocol.transport = mock_transport
+    mock_protocol.connected = True
 
     ctl = MGMTBluetoothCtl(5.0, {})
     ctl.protocol = mock_protocol
@@ -1061,13 +1216,12 @@ def test_load_conn_params_explicit_invalid_address(
     assert "Invalid MAC address: AA:BB" in caplog.text
 
 
-def test_load_conn_params_explicit_transport_error(
+def test_load_conn_params_explicit_write_error(
     caplog: pytest.LogCaptureFixture,
 ) -> None:
-    """Test load_conn_params_explicit with transport write error."""
+    """Test load_conn_params_explicit with a socket write error."""
     mock_protocol = Mock(spec=BluetoothMGMTProtocol)
-    mock_transport = Mock()
-    mock_protocol.transport = mock_transport
+    mock_protocol.connected = True
     mock_protocol._write_to_socket = Mock(side_effect=Exception("Transport error"))
 
     ctl = MGMTBluetoothCtl(5.0, {})
@@ -1081,21 +1235,12 @@ def test_load_conn_params_explicit_transport_error(
     assert "Failed to load conn params" in caplog.text
 
 
-def _ctl_with_send_error(
-    event_loop: asyncio.AbstractEventLoop, error: Exception
-) -> tuple[MGMTBluetoothCtl, Mock]:
+def _ctl_with_send_error(error: Exception) -> tuple[MGMTBluetoothCtl, Mock]:
     """Return a ctl whose real protocol writes to a socket raising ``error``."""
     mock_socket = Mock()
     mock_socket.send = Mock(side_effect=error)
-    protocol = BluetoothMGMTProtocol(
-        event_loop.create_future(),
-        {},
-        Mock(),
-        Mock(return_value=False),
-        mock_socket,
-        {},
-    )
-    protocol.transport = Mock()
+    protocol = make_protocol(sock=mock_socket)
+    protocol.connected = True
     ctl = MGMTBluetoothCtl(5.0, {})
     ctl.protocol = protocol
     return ctl, mock_socket
@@ -1121,13 +1266,12 @@ def _logged(caplog: pytest.LogCaptureFixture) -> list[tuple[int, str]]:
 
 @pytest.mark.parametrize("load", [_load_fast, _load_explicit])
 def test_load_conn_params_enomem_counts_as_sent(
-    event_loop: asyncio.AbstractEventLoop,
     caplog: pytest.LogCaptureFixture,
     load: Callable[..., bool],
 ) -> None:
     """ENOMEM counts as sent; each adapter warns, then logs at debug."""
     ctl, mock_socket = _ctl_with_send_error(
-        event_loop, OSError(errno.ENOMEM, "Cannot allocate memory")
+        OSError(errno.ENOMEM, "Cannot allocate memory")
     )
 
     with (
@@ -1156,13 +1300,10 @@ def test_load_conn_params_enomem_counts_as_sent(
 
 
 def test_load_conn_params_enomem_warns_again_after_interval(
-    event_loop: asyncio.AbstractEventLoop,
     caplog: pytest.LogCaptureFixture,
 ) -> None:
     """After the interval the next ENOMEM warns again with the count since."""
-    ctl, _ = _ctl_with_send_error(
-        event_loop, OSError(errno.ENOMEM, "Cannot allocate memory")
-    )
+    ctl, _ = _ctl_with_send_error(OSError(errno.ENOMEM, "Cannot allocate memory"))
     interval = CONN_PARAM_ENOMEM_WARN_INTERVAL
 
     with (
@@ -1191,13 +1332,10 @@ def test_load_conn_params_enomem_warns_again_after_interval(
 
 
 def test_load_conn_params_enomem_warns_again_after_reconnect(
-    event_loop: asyncio.AbstractEventLoop,
     caplog: pytest.LogCaptureFixture,
 ) -> None:
     """Losing the mgmt socket resets the warning state."""
-    ctl, _ = _ctl_with_send_error(
-        event_loop, OSError(errno.ENOMEM, "Cannot allocate memory")
-    )
+    ctl, _ = _ctl_with_send_error(OSError(errno.ENOMEM, "Cannot allocate memory"))
 
     with (
         patch("habluetooth.channels.bluez.monotonic_time_coarse", return_value=100.0),
@@ -1217,12 +1355,11 @@ def test_load_conn_params_enomem_warns_again_after_reconnect(
 
 @pytest.mark.parametrize("load", [_load_fast, _load_explicit])
 def test_load_conn_params_invalid_adapter_index(
-    event_loop: asyncio.AbstractEventLoop,
     caplog: pytest.LogCaptureFixture,
     load: Callable[..., bool],
 ) -> None:
     """An adapter index that does not fit the header fails instead of raising."""
-    ctl, mock_socket = _ctl_with_send_error(event_loop, OSError(errno.EIO, "unused"))
+    ctl, mock_socket = _ctl_with_send_error(OSError(errno.EIO, "unused"))
 
     assert load(ctl, 65536) is False
 
@@ -1232,12 +1369,11 @@ def test_load_conn_params_invalid_adapter_index(
 
 @pytest.mark.parametrize("load", [_load_fast, _load_explicit])
 def test_load_conn_params_other_oserror_still_fails(
-    event_loop: asyncio.AbstractEventLoop,
     caplog: pytest.LogCaptureFixture,
     load: Callable[[MGMTBluetoothCtl], bool],
 ) -> None:
     """Errors other than ENOMEM still fail and log as before."""
-    ctl, _ = _ctl_with_send_error(event_loop, OSError(errno.EIO, "I/O error"))
+    ctl, _ = _ctl_with_send_error(OSError(errno.EIO, "I/O error"))
 
     assert load(ctl) is False
 
@@ -1246,12 +1382,10 @@ def test_load_conn_params_other_oserror_still_fails(
 
 
 def test_write_to_socket_enomem_logged_for_other_commands(
-    event_loop: asyncio.AbstractEventLoop, caplog: pytest.LogCaptureFixture
+    caplog: pytest.LogCaptureFixture,
 ) -> None:
     """Without quiet_enomem, ENOMEM is still logged and re-raised."""
-    ctl, _ = _ctl_with_send_error(
-        event_loop, OSError(errno.ENOMEM, "Cannot allocate memory")
-    )
+    ctl, _ = _ctl_with_send_error(OSError(errno.ENOMEM, "Cannot allocate memory"))
     assert ctl.protocol is not None
 
     with pytest.raises(OSError, match="Cannot allocate memory"):
@@ -1261,20 +1395,13 @@ def test_write_to_socket_enomem_logged_for_other_commands(
 
 
 def test_kernel_bug_workaround_send_returns_zero(
-    event_loop: asyncio.AbstractEventLoop, caplog: pytest.LogCaptureFixture
+    caplog: pytest.LogCaptureFixture,
 ) -> None:
     """Test that the kernel bug workaround handles send returning 0."""
-    future = event_loop.create_future()
-    scanners: dict[int, BaseHaScanner] = {}
-    on_connection_lost = Mock()
-    is_shutting_down = Mock(return_value=False)
-
     # Create a mock socket that returns 0 (kernel bug behavior)
     mock_socket = Mock()
     mock_socket.send = Mock(return_value=0)
-    protocol = BluetoothMGMTProtocol(
-        future, scanners, on_connection_lost, is_shutting_down, mock_socket, {}
-    )
+    protocol = make_protocol(sock=mock_socket)
 
     # Send some data
     test_data = b"\x25\x00\x00\x00\x00\x00"
@@ -1287,20 +1414,13 @@ def test_kernel_bug_workaround_send_returns_zero(
 
 
 def test_kernel_bug_workaround_send_raises_exception(
-    event_loop: asyncio.AbstractEventLoop, caplog: pytest.LogCaptureFixture
+    caplog: pytest.LogCaptureFixture,
 ) -> None:
     """Test that _write_to_socket handles and re-raises exceptions."""
-    future = event_loop.create_future()
-    scanners: dict[int, BaseHaScanner] = {}
-    on_connection_lost = Mock()
-    is_shutting_down = Mock(return_value=False)
-
     # Create a mock socket that raises an exception
     mock_socket = Mock()
     mock_socket.send = Mock(side_effect=OSError("Socket error"))
-    protocol = BluetoothMGMTProtocol(
-        future, scanners, on_connection_lost, is_shutting_down, mock_socket, {}
-    )
+    protocol = make_protocol(sock=mock_socket)
 
     # Send some data and expect the exception to be re-raised
     test_data = b"\x25\x00\x00\x00\x00\x00"
@@ -1314,10 +1434,9 @@ def test_kernel_bug_workaround_send_raises_exception(
 
 
 def test_close() -> None:
-    """Test close method."""
+    """Test close cancels reconnecting and closes the socket via the protocol."""
     mock_protocol = Mock(spec=BluetoothMGMTProtocol)
-    mock_transport = Mock()
-    mock_protocol.transport = mock_transport
+    mock_protocol.connected = True
     mock_sock = Mock()
     mock_reconnect_task = Mock()
 
@@ -1326,21 +1445,30 @@ def test_close() -> None:
     ctl.sock = mock_sock
     ctl._reconnect_task = mock_reconnect_task
 
-    with patch("habluetooth.channels.bluez.btmgmt_socket.close") as mock_close:
-        ctl.close()
+    ctl.close()
 
-        mock_reconnect_task.cancel.assert_called_once()
-        mock_transport.close.assert_called_once()
-        mock_close.assert_called_once_with(mock_sock)
-        assert ctl.protocol is None
+    mock_reconnect_task.cancel.assert_called_once()
+    mock_protocol.close.assert_called_once()
+    mock_sock.close.assert_not_called()
+    assert ctl.protocol is None
 
 
 def test_close_no_protocol() -> None:
     """Test close when protocol is not set."""
     ctl = MGMTBluetoothCtl(5.0, {})
     # Should not raise any exception
-    with patch("habluetooth.channels.bluez.btmgmt_socket.close"):
-        ctl.close()
+    ctl.close()
+
+
+def test_close_socket_without_protocol() -> None:
+    """Test close closes an open socket that has no protocol reading it."""
+    mock_sock = Mock()
+    ctl = MGMTBluetoothCtl(5.0, {})
+    ctl.sock = mock_sock
+
+    ctl.close()
+
+    mock_sock.close.assert_called_once()
 
 
 @pytest.mark.asyncio
@@ -1381,8 +1509,7 @@ async def test_on_connection_lost_during_shutdown(
 async def test_reconnect_task() -> None:
     """Test reconnect_task behavior."""
     mock_protocol = Mock(spec=BluetoothMGMTProtocol)
-    mock_transport = Mock()
-    mock_protocol.transport = mock_transport
+    mock_protocol.connected = True
 
     establish_count = 0
 
@@ -1422,6 +1549,45 @@ async def test_reconnect_task() -> None:
             await task
 
         assert establish_count >= 2
+
+
+@pytest.mark.asyncio
+async def test_reconnect_task_logs_first_failure_and_recovery(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """Test a failing reconnect warns once, retries at debug, then logs recovery."""
+    caplog.set_level(logging.DEBUG)
+    ctl = MGMTBluetoothCtl(5.0, {})
+    reconnected = asyncio.Event()
+    attempts = 0
+
+    async def mock_establish_connection() -> None:
+        nonlocal attempts
+        attempts += 1
+        if attempts <= 3:
+            msg = "No such device"
+            raise BluetoothSocketError(msg)
+        ctl._on_connection_lost_future = asyncio.get_running_loop().create_future()
+        reconnected.set()
+
+    with (
+        patch.object(
+            ctl, "_establish_connection", side_effect=mock_establish_connection
+        ),
+        patch("habluetooth.channels.bluez.asyncio.sleep", AsyncMock()),
+    ):
+        task = asyncio.create_task(ctl.reconnect_task())
+        await asyncio.wait_for(reconnected.wait(), 1)
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+
+    warnings = [r for r in caplog.records if r.levelno == logging.WARNING]
+    assert [r.getMessage() for r in warnings] == [
+        "Bluetooth management socket reconnect failed, retrying: No such device"
+    ]
+    assert "reconnect attempt 3 failed" in caplog.text
+    assert "reconnected after 3 failed attempts" in caplog.text
 
 
 @pytest.mark.asyncio
@@ -1491,16 +1657,7 @@ async def test_reconnect_task_shutdown() -> None:
 @pytest.mark.asyncio
 async def test_command_response_context_manager() -> None:
     """Test the command_response context manager."""
-    future = asyncio.get_running_loop().create_future()
-    future.set_result(None)  # Mark connection as made
-    scanners: dict[int, BaseHaScanner] = {}
-    on_connection_lost = Mock()
-    is_shutting_down = Mock(return_value=False)
-
-    mock_sock = Mock()
-    protocol = BluetoothMGMTProtocol(
-        future, scanners, on_connection_lost, is_shutting_down, mock_sock, {}
-    )
+    protocol = make_protocol()
 
     # Test successful command response
     opcode = 0x0015  # MGMT_OP_GET_CONNECTIONS
@@ -1518,7 +1675,7 @@ async def test_command_response_context_manager() -> None:
             + b"\x00"  # status (success)
         )
 
-        protocol.data_received(response_data)
+        feed(protocol, response_data)
 
         # Get the result
         status, _data = await response_future
@@ -1531,15 +1688,7 @@ async def test_command_response_context_manager() -> None:
 @pytest.mark.asyncio
 async def test_command_response_cleanup_on_exception() -> None:
     """Test that command_response cleans up even if an exception occurs."""
-    future = asyncio.get_running_loop().create_future()
-    scanners: dict[int, BaseHaScanner] = {}
-    on_connection_lost = Mock()
-    is_shutting_down = Mock(return_value=False)
-
-    mock_sock = Mock()
-    protocol = BluetoothMGMTProtocol(
-        future, scanners, on_connection_lost, is_shutting_down, mock_sock, {}
-    )
+    protocol = make_protocol()
 
     opcode = 0x0015  # MGMT_OP_GET_CONNECTIONS
 
@@ -1560,15 +1709,7 @@ async def test_command_response_cleanup_on_exception() -> None:
 @pytest.mark.asyncio
 async def test_get_connections_response_handling() -> None:
     """Test handling of GET_CONNECTIONS command response."""
-    future = asyncio.get_running_loop().create_future()
-    scanners: dict[int, BaseHaScanner] = {}
-    on_connection_lost = Mock()
-    is_shutting_down = Mock(return_value=False)
-
-    mock_sock = Mock()
-    protocol = BluetoothMGMTProtocol(
-        future, scanners, on_connection_lost, is_shutting_down, mock_sock, {}
-    )
+    protocol = make_protocol()
 
     opcode = 0x0015  # MGMT_OP_GET_CONNECTIONS
 
@@ -1583,7 +1724,7 @@ async def test_get_connections_response_handling() -> None:
             + b"\x14"  # status (permission denied)
         )
 
-        protocol.data_received(response_data)
+        feed(protocol, response_data)
 
         # Verify the future was resolved with the status
         status, data = await response_future
@@ -1594,15 +1735,7 @@ async def test_get_connections_response_handling() -> None:
 @pytest.mark.asyncio
 async def test_get_connections_response_with_data() -> None:
     """Test GET_CONNECTIONS response with additional data."""
-    future = asyncio.get_running_loop().create_future()
-    scanners: dict[int, BaseHaScanner] = {}
-    on_connection_lost = Mock()
-    is_shutting_down = Mock(return_value=False)
-
-    mock_sock = Mock()
-    protocol = BluetoothMGMTProtocol(
-        future, scanners, on_connection_lost, is_shutting_down, mock_sock, {}
-    )
+    protocol = make_protocol()
 
     opcode = 0x0015  # MGMT_OP_GET_CONNECTIONS
 
@@ -1621,7 +1754,7 @@ async def test_get_connections_response_with_data() -> None:
             + extra_data  # additional response data
         )
 
-        protocol.data_received(response_data)
+        feed(protocol, response_data)
 
         # Verify the future was resolved with status and data
         status, data = await response_future
@@ -1659,10 +1792,9 @@ async def test_check_capabilities_success() -> None:
     """Test _check_capabilities when permissions are available."""
     mgmt_ctl = MGMTBluetoothCtl(timeout=5.0, scanners={})
 
-    # Mock the protocol and transport
+    # Mock the protocol
     mock_protocol = Mock(spec=BluetoothMGMTProtocol)
-    mock_transport = Mock()
-    mock_protocol.transport = mock_transport
+    mock_protocol.connected = True
     mgmt_ctl.protocol = mock_protocol
 
     # Mock command_response to return success
@@ -1699,10 +1831,9 @@ async def test_check_capabilities_permission_denied() -> None:
     """Test _check_capabilities when permissions are denied."""
     mgmt_ctl = MGMTBluetoothCtl(timeout=5.0, scanners={})
 
-    # Mock the protocol and transport
+    # Mock the protocol
     mock_protocol = Mock(spec=BluetoothMGMTProtocol)
-    mock_transport = Mock()
-    mock_protocol.transport = mock_transport
+    mock_protocol.connected = True
     mgmt_ctl.protocol = mock_protocol
 
     # Mock command_response to return permission denied
@@ -1731,10 +1862,9 @@ async def test_check_capabilities_invalid_index() -> None:
     """Test _check_capabilities with invalid adapter index (still has permissions)."""
     mgmt_ctl = MGMTBluetoothCtl(timeout=5.0, scanners={})
 
-    # Mock the protocol and transport
+    # Mock the protocol
     mock_protocol = Mock(spec=BluetoothMGMTProtocol)
-    mock_transport = Mock()
-    mock_protocol.transport = mock_transport
+    mock_protocol.connected = True
     mgmt_ctl.protocol = mock_protocol
 
     # Mock command_response to return invalid index
@@ -1764,10 +1894,9 @@ async def test_check_capabilities_unknown_status() -> None:
     """Test _check_capabilities with unknown status code."""
     mgmt_ctl = MGMTBluetoothCtl(timeout=5.0, scanners={})
 
-    # Mock the protocol and transport
+    # Mock the protocol
     mock_protocol = Mock(spec=BluetoothMGMTProtocol)
-    mock_transport = Mock()
-    mock_protocol.transport = mock_transport
+    mock_protocol.connected = True
     mgmt_ctl.protocol = mock_protocol
 
     # Mock command_response to return unknown status
@@ -1797,10 +1926,9 @@ async def test_check_capabilities_timeout() -> None:
     """Test _check_capabilities when command times out."""
     mgmt_ctl = MGMTBluetoothCtl(timeout=5.0, scanners={})
 
-    # Mock the protocol and transport
+    # Mock the protocol
     mock_protocol = Mock(spec=BluetoothMGMTProtocol)
-    mock_transport = Mock()
-    mock_protocol.transport = mock_transport
+    mock_protocol.connected = True
     mgmt_ctl.protocol = mock_protocol
 
     # Mock command_response to timeout
@@ -1843,13 +1971,12 @@ async def test_check_capabilities_no_protocol() -> None:
 
 
 @pytest.mark.asyncio
-async def test_check_capabilities_no_transport() -> None:
-    """Test _check_capabilities when transport is not set."""
+async def test_check_capabilities_protocol_closed() -> None:
+    """Test _check_capabilities when the protocol's socket is closed."""
     mgmt_ctl = MGMTBluetoothCtl(timeout=5.0, scanners={})
 
-    # Mock protocol with no transport
     mock_protocol = Mock(spec=BluetoothMGMTProtocol)
-    mock_protocol.transport = None
+    mock_protocol.connected = False
     mgmt_ctl.protocol = mock_protocol
 
     with pytest.raises(OSError, match="not connected") as exc_info:
@@ -1862,7 +1989,7 @@ async def test_check_capabilities_not_powered() -> None:
     """Test _check_capabilities with a powered off adapter (still has permissions)."""
     mgmt_ctl = MGMTBluetoothCtl(timeout=5.0, scanners={})
     mock_protocol = Mock(spec=BluetoothMGMTProtocol)
-    mock_protocol.transport = Mock()
+    mock_protocol.connected = True
     mock_protocol.command_response = _stub_command_response(0x0F)
     mock_protocol._write_to_socket = Mock()
     mgmt_ctl.protocol = mock_protocol
@@ -1882,7 +2009,7 @@ async def test_check_capabilities_send_error(error: BaseException) -> None:
     """Test _check_capabilities when sending the command fails."""
     mgmt_ctl = MGMTBluetoothCtl(timeout=5.0, scanners={})
     mock_protocol = Mock(spec=BluetoothMGMTProtocol)
-    mock_protocol.transport = Mock()
+    mock_protocol.connected = True
     mock_protocol.command_response = _stub_command_response(0x00)
     mock_protocol._write_to_socket = Mock(side_effect=error)
     mgmt_ctl.protocol = mock_protocol
@@ -1901,7 +2028,7 @@ async def test_check_capabilities_send_permission_error() -> None:
     """Test a permission error while sending counts as missing capabilities."""
     mgmt_ctl = MGMTBluetoothCtl(timeout=5.0, scanners={})
     mock_protocol = Mock(spec=BluetoothMGMTProtocol)
-    mock_protocol.transport = Mock()
+    mock_protocol.connected = True
     mock_protocol.command_response = _stub_command_response(0x00)
     mock_protocol._write_to_socket = Mock(
         side_effect=PermissionError(1, "Operation not permitted")
@@ -1933,8 +2060,7 @@ async def test_setup_with_failed_capabilities() -> None:
 
         # Mock protocol for close operation
         mock_protocol = Mock()
-        mock_transport = Mock()
-        mock_protocol.transport = mock_transport
+        mock_protocol.connected = True
         mgmt_ctl.protocol = mock_protocol
 
         # Setup should raise PermissionError
@@ -1945,8 +2071,8 @@ async def test_setup_with_failed_capabilities() -> None:
 
         # Verify cleanup
         assert mgmt_ctl._shutting_down is True
-        mock_transport.close.assert_called_once()
-        mock_btmgmt.close.assert_called_once_with(mock_socket)
+        mock_protocol.close.assert_called_once()
+        mock_socket.close.assert_not_called()
 
 
 def _stub_command_response(
@@ -1979,7 +2105,7 @@ def _setup_ctl_with_stub_protocol(
     mgmt_ctl = MGMTBluetoothCtl(timeout=5.0, scanners={})
     mgmt_ctl.sock = mock_socket
     mock_protocol = Mock(spec=BluetoothMGMTProtocol)
-    mock_protocol.transport = Mock()
+    mock_protocol.connected = True
     mock_protocol._write_to_socket = Mock()
     mgmt_ctl.protocol = mock_protocol
     return mgmt_ctl, mock_protocol, mock_socket
@@ -1995,7 +2121,6 @@ async def test_setup_permission_denied_status() -> None:
         mgmt_ctl, mock_protocol, mock_socket = _setup_ctl_with_stub_protocol(
             mock_btmgmt
         )
-        mock_transport = mock_protocol.transport
         mock_protocol.command_response = _stub_command_response(0x14)
 
         with pytest.raises(
@@ -2006,8 +2131,8 @@ async def test_setup_permission_denied_status() -> None:
     assert mgmt_ctl._shutting_down is True
     assert mgmt_ctl.can_discover is False
     assert mgmt_ctl._reconnect_task is None
-    mock_transport.close.assert_called_once()
-    mock_btmgmt.close.assert_called_once_with(mock_socket)
+    mock_protocol.close.assert_called_once()
+    mock_socket.close.assert_not_called()
 
 
 @pytest.mark.asyncio
@@ -2020,7 +2145,6 @@ async def test_setup_not_powered_keeps_socket() -> None:
         mgmt_ctl, mock_protocol, mock_socket = _setup_ctl_with_stub_protocol(
             mock_btmgmt
         )
-        mock_transport = mock_protocol.transport
         mock_protocol.command_response = _stub_command_response(0x0F)
 
         await mgmt_ctl.setup()
@@ -2031,8 +2155,8 @@ async def test_setup_not_powered_keeps_socket() -> None:
             assert mgmt_ctl.sock is mock_socket
             assert mgmt_ctl.protocol is mock_protocol
             assert mgmt_ctl._reconnect_task is not None
-            mock_transport.close.assert_not_called()
-            mock_btmgmt.close.assert_not_called()
+            mock_protocol.close.assert_not_called()
+            mock_socket.close.assert_not_called()
         finally:
             mgmt_ctl.close()
 
@@ -2072,7 +2196,6 @@ async def test_setup_capability_check_failed(
         mgmt_ctl, mock_protocol, mock_socket = _setup_ctl_with_stub_protocol(
             mock_btmgmt
         )
-        mock_transport = mock_protocol.transport
         mock_protocol.command_response = _stub_command_response(status)
 
         with pytest.raises(OSError, match=re.escape(expected_message)) as exc_info:
@@ -2084,8 +2207,8 @@ async def test_setup_capability_check_failed(
     assert mgmt_ctl._shutting_down is True
     assert mgmt_ctl.can_discover is False
     assert mgmt_ctl._reconnect_task is None
-    mock_transport.close.assert_called_once()
-    mock_btmgmt.close.assert_called_once_with(mock_socket)
+    mock_protocol.close.assert_called_once()
+    mock_socket.close.assert_not_called()
 
 
 @pytest.mark.asyncio
@@ -2104,14 +2227,14 @@ async def test_setup_capability_check_not_connected() -> None:
     assert not isinstance(exc_info.value, PermissionError)
     assert mgmt_ctl._shutting_down is True
     assert mgmt_ctl.can_discover is False
-    mock_btmgmt.close.assert_called_once_with(mock_socket)
+    mock_socket.close.assert_called_once()
 
 
 def _mgmt_ctl_with_mock_protocol() -> tuple[MGMTBluetoothCtl, Mock]:
-    """Return a MGMTBluetoothCtl wired to a mock protocol/transport."""
+    """Return a MGMTBluetoothCtl wired to a mock protocol."""
     mgmt_ctl = MGMTBluetoothCtl(timeout=5.0, scanners={})
     mock_protocol = Mock(spec=BluetoothMGMTProtocol)
-    mock_protocol.transport = Mock()
+    mock_protocol.connected = True
     mock_protocol._write_to_socket = Mock()
     mgmt_ctl.protocol = mock_protocol
     return mgmt_ctl, mock_protocol
@@ -2239,20 +2362,17 @@ async def test_discovery_command_response_error(exc_type: type[Exception]) -> No
 @pytest.mark.asyncio
 async def test_command_response_skips_already_resolved_future() -> None:
     """A command-complete for an already-resolved future does not re-set it."""
-    future: asyncio.Future[None] = asyncio.get_running_loop().create_future()
-    future.set_result(None)
-    protocol = BluetoothMGMTProtocol(
-        future, {}, Mock(), Mock(return_value=False), Mock(), {}
-    )
+    protocol = make_protocol()
     async with protocol.command_response(MGMT_OP_START_DISCOVERY, 0) as fut:
         # Resolve early, then deliver a late response for the same command.
         fut.set_result((0x00, b""))
-        protocol.data_received(
+        feed(
+            protocol,
             b"\x01\x00"  # MGMT_EV_CMD_COMPLETE
             b"\x00\x00"  # controller index 0
             b"\x03\x00"  # param_len
             + MGMT_OP_START_DISCOVERY.to_bytes(2, "little")
-            + b"\x05"  # different status, must be ignored
+            + b"\x05",  # different status, must be ignored
         )
         assert fut.result() == (0x00, b"")
 
@@ -2260,25 +2380,23 @@ async def test_command_response_skips_already_resolved_future() -> None:
 @pytest.mark.asyncio
 async def test_command_response_for_unregistered_command_is_ignored() -> None:
     """A command-complete with no waiter is dropped without breaking later ones."""
-    future: asyncio.Future[None] = asyncio.get_running_loop().create_future()
-    future.set_result(None)
-    protocol = BluetoothMGMTProtocol(
-        future, {}, Mock(), Mock(return_value=False), Mock(), {}
-    )
+    protocol = make_protocol()
     # No command_response registered for this opcode/controller: must not raise.
-    protocol.data_received(
+    feed(
+        protocol,
         b"\x01\x00"  # MGMT_EV_CMD_COMPLETE
         b"\x00\x00"  # controller index 0
         b"\x03\x00"  # param_len
         + MGMT_OP_START_DISCOVERY.to_bytes(2, "little")
-        + b"\x00"  # status success
+        + b"\x00",  # status success
     )
     # A subsequently registered command still resolves normally.
     async with protocol.command_response(MGMT_OP_STOP_DISCOVERY, 0) as fut:
-        protocol.data_received(
+        feed(
+            protocol,
             b"\x01\x00"
             b"\x00\x00"
-            b"\x03\x00" + MGMT_OP_STOP_DISCOVERY.to_bytes(2, "little") + b"\x00"
+            b"\x03\x00" + MGMT_OP_STOP_DISCOVERY.to_bytes(2, "little") + b"\x00",
         )
         status, _ = await fut
         assert status == 0x00
@@ -2349,23 +2467,20 @@ async def test_remove_adv_monitor_failure() -> None:
 @pytest.mark.asyncio
 async def test_per_controller_command_response_isolation() -> None:
     """Concurrent same-opcode commands on two controllers do not collide."""
-    future: asyncio.Future[None] = asyncio.get_running_loop().create_future()
-    future.set_result(None)
-    protocol = BluetoothMGMTProtocol(
-        future, {}, Mock(), Mock(return_value=False), Mock(), {}
-    )
+    protocol = make_protocol()
 
     async with (
         protocol.command_response(MGMT_OP_START_DISCOVERY, 0) as fut0,
         protocol.command_response(MGMT_OP_START_DISCOVERY, 1) as fut1,
     ):
         # Command complete for controller 1 only.
-        protocol.data_received(
+        feed(
+            protocol,
             b"\x01\x00"  # MGMT_EV_CMD_COMPLETE
             b"\x01\x00"  # controller index 1
             b"\x03\x00"  # param_len
             + MGMT_OP_START_DISCOVERY.to_bytes(2, "little")
-            + b"\x00"  # status success
+            + b"\x00",  # status success
         )
         assert fut1.done()
         assert not fut0.done()
@@ -2479,7 +2594,7 @@ async def test_disconnect_device_success() -> None:
 async def test_disconnect_device_no_response() -> None:
     """A command with no response (timeout) returns False."""
     mgmt_ctl, mock_protocol = _mgmt_ctl_with_mock_protocol()
-    mock_protocol.transport = None  # no connection -> _send_command_await None
+    mock_protocol.connected = False  # no connection -> _send_command_await None
     assert (
         await mgmt_ctl.disconnect_device(0, "AA:BB:CC:DD:EE:FF", BDADDR_LE_PUBLIC)
         is False
@@ -2633,28 +2748,18 @@ def _new_ltk_frame(
 
 
 def _protocol_with_handlers(
-    event_loop: asyncio.AbstractEventLoop,
     handlers: dict[tuple[int, str], Callable[..., None]],
 ) -> BluetoothMGMTProtocol:
-    return BluetoothMGMTProtocol(
-        event_loop.create_future(),
-        {},
-        Mock(),
-        Mock(return_value=False),
-        Mock(),
-        handlers,
-    )
+    return make_protocol(pairing_handlers=handlers)
 
 
-def test_data_received_new_long_term_key(
-    event_loop: asyncio.AbstractEventLoop,
-) -> None:
+def test_frame_new_long_term_key() -> None:
     """A NEW_LONG_TERM_KEY event is decoded and routed to its handler."""
     received: list[object] = []
     handlers = {(0, "AA:BB:CC:DD:EE:FF"): received.append}
-    protocol = _protocol_with_handlers(event_loop, handlers)
+    protocol = _protocol_with_handlers(handlers)
 
-    protocol.data_received(_new_ltk_frame())
+    feed(protocol, _new_ltk_frame())
 
     assert len(received) == 1
     event = received[0]
@@ -2673,70 +2778,63 @@ def test_data_received_new_long_term_key(
     )
 
 
-def test_data_received_auth_failed(event_loop: asyncio.AbstractEventLoop) -> None:
+def test_frame_auth_failed() -> None:
     """An AUTHENTICATION_FAILED event is decoded and routed to its handler."""
     received: list[object] = []
     handlers = {(0, "AA:BB:CC:DD:EE:FF"): received.append}
-    protocol = _protocol_with_handlers(event_loop, handlers)
+    protocol = _protocol_with_handlers(handlers)
 
     param = b"\xff\xee\xdd\xcc\xbb\xaa" + bytes([0x01, 0x05])  # type, status
     header = (
         (0x0011).to_bytes(2, "little") + b"\x00\x00" + len(param).to_bytes(2, "little")
     )
-    protocol.data_received(header + param)
+    feed(protocol, header + param)
 
     assert received == [AuthenticationFailed("AA:BB:CC:DD:EE:FF", 0x01, 0x05)]
 
 
-def test_pairing_event_without_handler_is_dropped(
-    event_loop: asyncio.AbstractEventLoop,
-) -> None:
+def test_pairing_event_without_handler_is_dropped() -> None:
     """An event for an unregistered peer is dropped without error."""
-    protocol = _protocol_with_handlers(event_loop, {})
-    protocol.data_received(_new_ltk_frame())  # no handlers -> no-op
+    protocol = _protocol_with_handlers({})
+    feed(protocol, _new_ltk_frame())  # no handlers -> no-op
     auth_param = b"\xff\xee\xdd\xcc\xbb\xaa" + bytes([0x01, 0x05])
     auth_header = (
         (0x0011).to_bytes(2, "little")
         + b"\x00\x00"
         + len(auth_param).to_bytes(2, "little")
     )
-    protocol.data_received(auth_header + auth_param)  # no handlers -> no-op
+    feed(protocol, auth_header + auth_param)  # no handlers -> no-op
 
 
-def test_truncated_new_long_term_key_is_dropped(
-    event_loop: asyncio.AbstractEventLoop,
-) -> None:
+def test_truncated_new_long_term_key_is_dropped() -> None:
     """A NEW_LONG_TERM_KEY event too short to hold a key is dropped."""
     received: list[object] = []
     handlers = {(0, "AA:BB:CC:DD:EE:FF"): received.append}
-    protocol = _protocol_with_handlers(event_loop, handlers)
+    protocol = _protocol_with_handlers(handlers)
 
     param = b"\x01\xff\xee"  # store_hint + 2 bytes (well short of 1 + 36)
     header = (
         (0x000A).to_bytes(2, "little") + b"\x00\x00" + len(param).to_bytes(2, "little")
     )
-    protocol.data_received(header + param)
+    feed(protocol, header + param)
     assert received == []
 
 
-def test_truncated_auth_failed_is_dropped(
-    event_loop: asyncio.AbstractEventLoop,
-) -> None:
+def test_truncated_auth_failed_is_dropped() -> None:
     """An AUTHENTICATION_FAILED event shorter than 8 bytes is dropped."""
     received: list[object] = []
     handlers = {(0, "AA:BB:CC:DD:EE:FF"): received.append}
-    protocol = _protocol_with_handlers(event_loop, handlers)
+    protocol = _protocol_with_handlers(handlers)
 
     param = b"\xff\xee\xdd"  # 3 bytes, short of 8
     header = (
         (0x0011).to_bytes(2, "little") + b"\x00\x00" + len(param).to_bytes(2, "little")
     )
-    protocol.data_received(header + param)
+    feed(protocol, header + param)
     assert received == []
 
 
 def test_pairing_handler_exception_is_isolated(
-    event_loop: asyncio.AbstractEventLoop,
     caplog: pytest.LogCaptureFixture,
 ) -> None:
     """A raising handler is logged, not allowed to break the read loop."""
@@ -2746,17 +2844,17 @@ def test_pairing_handler_exception_is_isolated(
         raise RuntimeError(msg)
 
     handlers = {(0, "AA:BB:CC:DD:EE:FF"): boom}
-    protocol = _protocol_with_handlers(event_loop, handlers)
+    protocol = _protocol_with_handlers(handlers)
     with caplog.at_level("ERROR", logger="habluetooth.channels.bluez"):
-        # Neither dispatch path should raise out of data_received.
-        protocol.data_received(_new_ltk_frame())
+        # Neither dispatch path should raise out of the reader.
+        feed(protocol, _new_ltk_frame())
         auth_param = b"\xff\xee\xdd\xcc\xbb\xaa" + bytes([0x01, 0x05])
         auth_header = (
             (0x0011).to_bytes(2, "little")
             + b"\x00\x00"
             + len(auth_param).to_bytes(2, "little")
         )
-        protocol.data_received(auth_header + auth_param)
+        feed(protocol, auth_header + auth_param)
     assert caplog.text.count("Error in") == 2  # both handlers logged
 
 
@@ -2859,31 +2957,27 @@ async def test_user_reply_rejects_invalid_address() -> None:
     mock_protocol._write_to_socket.assert_not_called()
 
 
-def test_data_received_user_confirmation_request(
-    event_loop: asyncio.AbstractEventLoop,
-) -> None:
+def test_frame_user_confirmation_request() -> None:
     """A USER_CONFIRMATION_REQUEST event decodes the comparison value."""
     received: list[object] = []
-    protocol = _protocol_with_handlers(event_loop, {(0, _PEER_STR): received.append})
+    protocol = _protocol_with_handlers({(0, _PEER_STR): received.append})
     param = _REV_PEER + bytes([0x01, 0x01]) + (123456).to_bytes(4, "little")
     header = (
         (0x000F).to_bytes(2, "little") + b"\x00\x00" + len(param).to_bytes(2, "little")
     )
-    protocol.data_received(header + param)
+    feed(protocol, header + param)
     assert received == [UserConfirmationRequest(_PEER_STR, 0x01, 0x01, 123456)]
 
 
-def test_data_received_user_passkey_request(
-    event_loop: asyncio.AbstractEventLoop,
-) -> None:
+def test_frame_user_passkey_request() -> None:
     """A USER_PASSKEY_REQUEST event routes to the handler."""
     received: list[object] = []
-    protocol = _protocol_with_handlers(event_loop, {(0, _PEER_STR): received.append})
+    protocol = _protocol_with_handlers({(0, _PEER_STR): received.append})
     param = _REV_PEER + bytes([0x01])
     header = (
         (0x0010).to_bytes(2, "little") + b"\x00\x00" + len(param).to_bytes(2, "little")
     )
-    protocol.data_received(header + param)
+    feed(protocol, header + param)
     assert received == [UserPasskeyRequest(_PEER_STR, 0x01)]
 
 
@@ -2891,18 +2985,16 @@ def test_data_received_user_passkey_request(
     ("event_code", "param"),
     [(0x000F, b"\xff\xee\xdd"), (0x0010, b"\xff\xee")],
 )
-def test_truncated_user_request_is_dropped(
-    event_loop: asyncio.AbstractEventLoop, event_code: int, param: bytes
-) -> None:
+def test_truncated_user_request_is_dropped(event_code: int, param: bytes) -> None:
     """A user-request event too short to parse is dropped, not mis-read."""
     received: list[object] = []
-    protocol = _protocol_with_handlers(event_loop, {(0, _PEER_STR): received.append})
+    protocol = _protocol_with_handlers({(0, _PEER_STR): received.append})
     header = (
         event_code.to_bytes(2, "little")
         + b"\x00\x00"
         + len(param).to_bytes(2, "little")
     )
-    protocol.data_received(header + param)
+    feed(protocol, header + param)
     assert received == []
 
 
@@ -2913,17 +3005,15 @@ def test_truncated_user_request_is_dropped(
         (0x0010, _REV_PEER + bytes([0x01])),
     ],
 )
-def test_user_request_without_handler_is_dropped(
-    event_loop: asyncio.AbstractEventLoop, event_code: int, param: bytes
-) -> None:
+def test_user_request_without_handler_is_dropped(event_code: int, param: bytes) -> None:
     """A user-request event for an unregistered peer is dropped without error."""
-    protocol = _protocol_with_handlers(event_loop, {})
+    protocol = _protocol_with_handlers({})
     header = (
         event_code.to_bytes(2, "little")
         + b"\x00\x00"
         + len(param).to_bytes(2, "little")
     )
-    protocol.data_received(header + param)  # no handlers -> no-op
+    feed(protocol, header + param)  # no handlers -> no-op
 
 
 @pytest.mark.asyncio
@@ -2938,27 +3028,230 @@ async def test_user_reply_rejects_out_of_range_passkey() -> None:
     mock_protocol._write_to_socket.assert_not_called()
 
 
+def test_malformed_message_warns_once(caplog: pytest.LogCaptureFixture) -> None:
+    """Test the first malformed message is a warning and later ones are debug."""
+    caplog.set_level(logging.DEBUG)
+    valid = _load_conn_param_complete(0)
+    protocol, _, _ = _started_protocol(
+        [b"\x01\x00\x00", valid[:-1], valid + b"\x00", valid]
+    )
+
+    protocol._read_ready_py()
+
+    malformed = [
+        record
+        for record in caplog.records
+        if "Ignoring malformed Bluetooth management message" in record.getMessage()
+    ]
+    assert [record.levelno for record in malformed] == [
+        logging.WARNING,
+        logging.DEBUG,
+        logging.DEBUG,
+    ]
+    assert malformed[0].getMessage().endswith("3 bytes, header parameter length -1")
+    assert (
+        malformed[1]
+        .getMessage()
+        .endswith(f"{len(valid) - 1} bytes, header parameter length {len(valid) - 6}")
+    )
+    assert _loaded_count(caplog) == 1
+    protocol.close()
+
+
+def test_read_ready_stops_when_callback_closes(mock_scanner: MockHaScanner) -> None:
+    """Test the socket.recv reader stops once a callback closes the protocol."""
+    on_connection_lost = Mock()
+    protocol, sock, mock_loop = _started_protocol(
+        [device_found_frame()] * 3, on_connection_lost, {0: mock_scanner}
+    )
+    mock_scanner._async_on_raw_advertisement.side_effect = lambda *_args: (
+        protocol.close()
+    )
+
+    protocol._read_ready_py()
+
+    mock_scanner._async_on_raw_advertisement.assert_called_once()
+    assert sock.recv_calls == 1
+    assert protocol.connected is False
+    mock_loop.remove_reader.assert_called_once_with(7)
+    on_connection_lost.assert_not_called()
+
+
+@_needs_unix_dgram
+def test_socket_reader_stops_when_callback_closes(
+    dgram_pair: DgramPair, mock_scanner: MockHaScanner
+) -> None:
+    """Test the registered reader never reads the fd again after a close."""
+    on_connection_lost = Mock()
+    protocol, ours, peer, reader = _socket_protocol(
+        dgram_pair, on_connection_lost, {0: mock_scanner}
+    )
+    for _ in range(3):
+        peer.send(device_found_frame())
+    mock_scanner._async_on_raw_advertisement.side_effect = lambda *_args: (
+        protocol.close()
+    )
+
+    reader()
+
+    mock_scanner._async_on_raw_advertisement.assert_called_once()
+    assert protocol.connected is False
+    assert ours.fileno() == -1
+    on_connection_lost.assert_not_called()
+
+
+class _SendFrameSocket(FrameSocket):
+    """A FrameSocket that also accepts commands."""
+
+    def __init__(self) -> None:
+        """Start with nothing queued and nothing sent."""
+        super().__init__()
+        self.sent: list[bytes] = []
+
+    def send(self, data: bytes) -> int:
+        """Record a command."""
+        self.sent.append(data)
+        return len(data)
+
+
+def _ctl_with_started_protocol() -> tuple[
+    MGMTBluetoothCtl, BluetoothMGMTProtocol, _SendFrameSocket
+]:
+    """Return a controller whose protocol is reading a command-accepting socket."""
+    sock = _SendFrameSocket()
+    protocol = make_protocol(sock=sock)
+    protocol.start_reading(Mock())
+    ctl = MGMTBluetoothCtl(timeout=30.0, scanners={})
+    ctl.protocol = protocol
+    return ctl, protocol, sock
+
+
+@pytest.mark.asyncio
+async def test_close_fails_pending_commands() -> None:
+    """Test a dropped socket fails waiting commands at once with the cause."""
+    protocol, _, _ = _started_protocol([])
+    cause = OSError(errno.ENETDOWN, "Network is down")
+
+    async with (
+        protocol.command_response(MGMT_OP_START_DISCOVERY, 0) as discovery,
+        protocol.command_response(MGMT_OP_STOP_DISCOVERY, 1) as stop,
+    ):
+        stop.set_result((0, b""))
+        protocol._fail(cause)
+        with pytest.raises(ConnectionError) as exc_info:
+            await discovery
+        assert exc_info.value.__cause__ is cause
+        assert isinstance(exc_info.value, OSError)
+        assert await stop == (0, b"")
+
+
+@pytest.mark.asyncio
+async def test_failed_teardown_still_fails_commands_and_reports_loss(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """Test a raising remove_reader or close still fails waiters and reports."""
+    caplog.set_level(logging.DEBUG)
+    on_connection_lost = Mock()
+    protocol, sock, loop = _started_protocol([], on_connection_lost)
+    loop.remove_reader.side_effect = RuntimeError("loop is closing")
+    sock.close = Mock(side_effect=OSError(errno.EBADF, "Bad file descriptor"))  # type: ignore[method-assign]
+
+    async with protocol.command_response(MGMT_OP_START_DISCOVERY, 0) as discovery:
+        protocol._fail(None)
+        with pytest.raises(ConnectionError):
+            await discovery
+
+    assert protocol.connected is False
+    on_connection_lost.assert_called_once()
+    assert "Failed to remove the mgmt socket reader" in caplog.text
+    assert "Failed to close the mgmt socket" in caplog.text
+    assert protocol.close() is False
+
+
+@pytest.mark.parametrize("use_c_reader", [False, True])
+def test_stale_reader_does_not_read_after_close(use_c_reader: bool) -> None:
+    """Test a reader still registered after close never touches the socket."""
+    protocol, sock, _ = _started_protocol([_load_conn_param_complete(0)])
+    protocol.close()
+    reader = protocol._read_ready_c if use_c_reader else protocol._read_ready_py
+    reader()
+    assert sock.recv_calls == 0
+    assert len(sock.messages) == 1
+
+
+@pytest.mark.asyncio
+async def test_send_command_fails_fast_when_socket_drops(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """Test a command waiting on a socket that hits EOF returns None at once."""
+    caplog.set_level(logging.DEBUG)
+    ctl, protocol, sock = _ctl_with_started_protocol()
+
+    task = asyncio.create_task(
+        ctl._send_command_await(MGMT_OP_START_DISCOVERY, 0, b"\x06")
+    )
+    await asyncio.sleep(0)
+    assert len(sock.sent) == 1
+    protocol._fail(None)
+
+    async with asyncio.timeout(1):
+        assert await task is None
+    assert "mgmt command 0x23 failed: Bluetooth management socket closed" in (
+        caplog.text
+    )
+
+
+@pytest.mark.asyncio
+async def test_capability_check_fails_fast_when_socket_drops() -> None:
+    """Test the capability check reports a dropped socket instead of a timeout."""
+    ctl, protocol, sock = _ctl_with_started_protocol()
+
+    task = asyncio.create_task(ctl._check_capabilities())
+    await asyncio.sleep(0)
+    assert len(sock.sent) == 1
+    protocol._fail(OSError(errno.ENETDOWN, "Network is down"))
+
+    async with asyncio.timeout(1):
+        with pytest.raises(
+            OSError,
+            match="capability check failed: Bluetooth management socket closed",
+        ):
+            await task
+
+
+@pytest.mark.asyncio
+async def test_ctl_close_fails_pending_commands() -> None:
+    """Test shutting down the controller fails a waiting command at once."""
+    ctl, _, _ = _ctl_with_started_protocol()
+
+    task = asyncio.create_task(
+        ctl._send_command_await(MGMT_OP_START_DISCOVERY, 0, b"\x06")
+    )
+    await asyncio.sleep(0)
+    ctl.close()
+
+    async with asyncio.timeout(1):
+        assert await task is None
+
+
 @pytest.mark.parametrize(("flag", "expected"), [(b"\x00", False), (b"\x01", True)])
-def test_data_received_discovering_event(
-    event_loop: asyncio.AbstractEventLoop,
+def test_frame_discovering_event(
     mock_scanner: MockHaScanner,
     flag: bytes,
     expected: bool,
+    caplog: pytest.LogCaptureFixture,
 ) -> None:
     """MGMT_EV_DISCOVERING reaches the scanner of its controller."""
     other = MockHaScanner()
-    protocol = BluetoothMGMTProtocol(
-        event_loop.create_future(),
-        {0: mock_scanner, 1: other},
-        Mock(),
-        Mock(return_value=False),
-        Mock(),
-        {},
-    )
+    protocol = make_protocol({0: mock_scanner, 1: other})
     # address type LE (0x06), then the discovering flag; then a frame for an
     # unknown controller and a truncated one, both ignored.
-    protocol.data_received(b"\x13\x00\x00\x00\x02\x00\x06" + flag)
-    protocol.data_received(b"\x13\x00\x05\x00\x02\x00\x06" + flag)
-    protocol.data_received(b"\x13\x00\x00\x00\x01\x00\x06")
+    feed(
+        protocol,
+        b"\x13\x00\x00\x00\x02\x00\x06" + flag,
+        b"\x13\x00\x05\x00\x02\x00\x06" + flag,
+        b"\x13\x00\x00\x00\x01\x00\x06",
+    )
     mock_scanner._async_on_discovering.assert_called_once_with(expected)
     other._async_on_discovering.assert_not_called()
+    assert "Ignoring malformed Bluetooth management message: 7 bytes" in caplog.text
