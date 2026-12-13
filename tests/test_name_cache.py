@@ -588,6 +588,10 @@ async def test_rename_does_not_flap_with_passive_scanner() -> None:
     passive = _SeedFakeScanner("esp32-passive", "esp32-passive", connector, True)
     passive_unsetup = passive.async_setup()
     passive_cancel = manager.async_register_scanner(passive)
+    # A scanner that never hears the address must be skipped by the sync
+    bystander = _SeedFakeScanner("esp32-bystander", "esp32-bystander", connector, True)
+    bystander_unsetup = bystander.async_setup()
+    bystander_cancel = manager.async_register_scanner(bystander)
     address = "5C:E7:53:00:00:92"
 
     active.inject_raw_advertisement(address, -60, _REAL_RAW)
@@ -605,11 +609,14 @@ async def test_rename_does_not_flap_with_passive_scanner() -> None:
             info = scanner._previous_service_info[address]
             assert info.name == _REAL_NAME
             assert info.device.name == _REAL_NAME
+        assert address not in bystander._previous_service_info
 
     active_cancel()
     active_unsetup()
     passive_cancel()
     passive_unsetup()
+    bystander_cancel()
+    bystander_unsetup()
 
 
 @pytest.mark.usefixtures("enable_bluetooth")

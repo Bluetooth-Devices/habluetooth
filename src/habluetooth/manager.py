@@ -1200,7 +1200,7 @@ class BluetoothManager:
         cached_name = self._name_cache[service_info.address]
         if cached_name is service_info.name:
             self._sync_scanner_names(service_info.address, cached_name)
-        elif cached_name != service_info.name:
+        else:
             service_info.name = cached_name
             service_info.device.name = cached_name
             service_info._advertisement = None
