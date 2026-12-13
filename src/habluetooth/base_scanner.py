@@ -614,6 +614,9 @@ class BaseHaScanner:
         info.raw = None
         self._previous_service_info[address] = info
 
+    def _async_on_discovering(self, discovering: bool) -> None:
+        """Handle mgmt discovery starting or stopping; only HaScannerMgmt cares."""
+
     def _async_on_raw_advertisement(
         self,
         address: _str,

@@ -84,6 +84,7 @@ class MockHaScanner(HaScanner):
         self.connectable = True
         # Mock the method that will be called
         self._async_on_raw_advertisement: Any = Mock()
+        self._async_on_discovering: Any = Mock()
 
 
 @pytest.fixture
@@ -345,6 +346,36 @@ def test_device_cache_reuses_address_and_details(mock_scanner: MockHaScanner) ->
     assert third.args[3] == make_bluez_details("11:22:33:44:55:66", "hci0")
 
 
+def test_device_cache_keeps_address_types_apart(mock_scanner: MockHaScanner) -> None:
+    """Test one address seen as public and random gets the matching details."""
+    protocol = make_protocol({0: mock_scanner})
+    public = device_found_frame(address_type=BDADDR_LE_PUBLIC)
+    random = device_found_frame(address_type=BDADDR_LE_RANDOM)
+
+    feed(protocol, public, random, public, random)
+
+    details = [c.args[3] for c in mock_scanner._async_on_raw_advertisement.mock_calls]
+    expected_public = make_bluez_details("AA:BB:CC:DD:EE:FF", "hci0", BDADDR_LE_PUBLIC)
+    expected_random = make_bluez_details("AA:BB:CC:DD:EE:FF", "hci0", BDADDR_LE_RANDOM)
+    assert details == [expected_public, expected_random] * 2
+    assert details[0] is details[2]
+    assert details[1] is details[3]
+
+
+def test_device_cache_skips_controller_index_past_key_width(
+    mock_scanner: MockHaScanner,
+) -> None:
+    """Test a controller index too wide for the cache key is parsed uncached."""
+    protocol = make_protocol({0x8000: mock_scanner})
+    frame = device_found_frame(controller_idx=0x8000)
+
+    feed(protocol, frame, frame)
+
+    first, second = mock_scanner._async_on_raw_advertisement.call_args_list
+    assert first.args[0] == second.args[0] == "AA:BB:CC:DD:EE:FF"
+    assert first.args[3] == make_bluez_details("AA:BB:CC:DD:EE:FF", "hci0")
+
+
 def test_device_cache_follows_adapter_and_is_bounded(
     mock_scanner: MockHaScanner,
 ) -> None:
@@ -572,7 +603,8 @@ def test_connection_lost_no_exception(
     on_connection_lost.assert_called_once()
 
 
-def test_frame_device_found(mock_scanner: MockHaScanner) -> None:
+@pytest.mark.parametrize("address_type", [BDADDR_LE_PUBLIC, BDADDR_LE_RANDOM])
+def test_frame_device_found(mock_scanner: MockHaScanner, address_type: int) -> None:
     """Test the reader handles DEVICE_FOUND event."""
     protocol = make_protocol({0: mock_scanner})
 
@@ -588,7 +620,7 @@ def test_frame_device_found(mock_scanner: MockHaScanner) -> None:
     header += param_len.to_bytes(2, "little")
 
     params = b"\xaa\xbb\xcc\xdd\xee\xff"  # address (reversed)
-    params += b"\x01"  # address_type
+    params += bytes((address_type,))
     params += b"\xc8"  # rssi = -56 (200 - 256)
     params += b"\x00\x00\x00\x00"  # flags
     params += len(ad_data).to_bytes(2, "little")  # ad_data_len
@@ -601,7 +633,7 @@ def test_frame_device_found(mock_scanner: MockHaScanner) -> None:
         expected_address,
         -56,
         ad_data,
-        make_bluez_details(expected_address, "hci0"),
+        make_bluez_details(expected_address, "hci0", address_type),
         ANY,
     )
 
@@ -681,7 +713,7 @@ def test_frame_adv_monitor_device_found(mock_scanner: MockHaScanner) -> None:
         expected_address,
         100,
         ad_data,
-        make_bluez_details(expected_address, "hci0"),
+        make_bluez_details(expected_address, "hci0", BDADDR_LE_RANDOM),
         ANY,
     )
 
@@ -2095,6 +2127,15 @@ async def test_stop_discovery_busy_is_not_success() -> None:
 
 
 @pytest.mark.asyncio
+async def test_stop_discovery_rejected_means_already_stopped() -> None:
+    """REJECTED on stop means the kernel window already ended: stopped."""
+    mgmt_ctl, mock_protocol = _mgmt_ctl_with_mock_protocol()
+    mock_protocol.command_response = _stub_command_response(0x0B)
+
+    assert await mgmt_ctl.stop_discovery(0) is True
+
+
+@pytest.mark.asyncio
 async def test_discovery_command_timeout() -> None:
     """A command whose response never arrives times out and reports failure."""
     mgmt_ctl, mock_protocol = _mgmt_ctl_with_mock_protocol()
@@ -2286,11 +2327,25 @@ def test_bytes_mac_to_str() -> None:
     assert bytes_mac_to_str(b"\xff\xee\xdd\xcc\xbb\xaa") == "AA:BB:CC:DD:EE:FF"
 
 
-def test_make_bluez_details() -> None:
-    """Test make_bluez_details."""
-    assert make_bluez_details("AA:BB:CC:DD:EE:FF", "hci0") == {
+@pytest.mark.parametrize(
+    ("address_type", "expected_type", "expected_prop"),
+    [
+        (None, BDADDR_LE_PUBLIC, "public"),
+        (BDADDR_LE_PUBLIC, BDADDR_LE_PUBLIC, "public"),
+        (BDADDR_LE_RANDOM, BDADDR_LE_RANDOM, "random"),
+        # BR/EDR never comes from LE discovery; treat it as LE public.
+        (0x00, BDADDR_LE_PUBLIC, "public"),
+    ],
+)
+def test_make_bluez_details(
+    address_type: int | None, expected_type: int, expected_prop: str
+) -> None:
+    """Test make_bluez_details carries the LE address type."""
+    args = () if address_type is None else (address_type,)
+    assert make_bluez_details("AA:BB:CC:DD:EE:FF", "hci0", *args) == {
         "path": "/org/bluez/hci0/dev_AA_BB_CC_DD_EE_FF",
-        "props": {"Adapter": "/org/bluez/hci0"},
+        "address_type": expected_type,
+        "props": {"Adapter": "/org/bluez/hci0", "AddressType": expected_prop},
     }
 
 
@@ -3010,3 +3065,26 @@ async def test_ctl_close_fails_pending_commands() -> None:
 
     async with asyncio.timeout(1):
         assert await task is None
+
+
+@pytest.mark.parametrize(("flag", "expected"), [(b"\x00", False), (b"\x01", True)])
+def test_frame_discovering_event(
+    mock_scanner: MockHaScanner,
+    flag: bytes,
+    expected: bool,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """MGMT_EV_DISCOVERING reaches the scanner of its controller."""
+    other = MockHaScanner()
+    protocol = make_protocol({0: mock_scanner, 1: other})
+    # address type LE (0x06), then the discovering flag; then a frame for an
+    # unknown controller and a truncated one, both ignored.
+    feed(
+        protocol,
+        b"\x13\x00\x00\x00\x02\x00\x06" + flag,
+        b"\x13\x00\x05\x00\x02\x00\x06" + flag,
+        b"\x13\x00\x00\x00\x01\x00\x06",
+    )
+    mock_scanner._async_on_discovering.assert_called_once_with(expected)
+    other._async_on_discovering.assert_not_called()
+    assert "Ignoring malformed Bluetooth management message: 7 bytes" in caplog.text

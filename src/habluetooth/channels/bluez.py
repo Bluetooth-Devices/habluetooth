@@ -18,6 +18,8 @@ from btsocket import btmgmt_socket
 from btsocket.btmgmt_socket import BluetoothSocketError
 
 from ..const import (
+    BDADDR_LE_PUBLIC,
+    BDADDR_LE_RANDOM,
     FAST_CONN_LATENCY,
     FAST_CONN_TIMEOUT,
     FAST_MAX_CONN_INTERVAL,
@@ -70,6 +72,8 @@ _MAX_READS_PER_WAKEUP = 64
 # Advertising devices whose address string and BlueZ details are kept per
 # protocol; the cache is cleared when it reaches this size.
 _MAX_CACHED_DEVICES = 1024
+# LE random address type, as a C constant for the device cache key.
+_BDADDR_LE_RANDOM = BDADDR_LE_RANDOM
 # Header is event_code (2 bytes), controller_idx (2 bytes), param_len (2 bytes)
 DEVICE_FOUND = 0x0012
 ADV_MONITOR_DEVICE_FOUND = 0x002F
@@ -97,6 +101,8 @@ MGMT_EV_NEW_LONG_TERM_KEY = 0x000A
 MGMT_EV_USER_CONFIRM_REQUEST = 0x000F
 MGMT_EV_USER_PASSKEY_REQUEST = 0x0010
 MGMT_EV_AUTH_FAILED = 0x0011
+# Discovery started or stopped on a controller, by any mgmt client.
+MGMT_EV_DISCOVERING = 0x0013
 MGMT_OP_USER_CONFIRM_REPLY = 0x001C
 MGMT_OP_USER_CONFIRM_NEG_REPLY = 0x001D
 MGMT_OP_USER_PASSKEY_REPLY = 0x001E
@@ -112,6 +118,9 @@ MGMT_STATUS_SUCCESS = 0x00
 # device-found events are still delivered to every open socket, so we treat it
 # as success for our purposes.
 MGMT_STATUS_BUSY = 0x0A
+# Rejected: for Stop Discovery, discovery was not running (the kernel window
+# already ended), so the stop has nothing left to do.
+MGMT_STATUS_REJECTED = 0x0B
 # Not Powered, Invalid Index and Permission Denied are used by the capability
 # check, see MGMTBluetoothCtl._has_mgmt_capabilities_from_status.
 MGMT_STATUS_NOT_POWERED = 0x0F
@@ -283,13 +292,18 @@ def bytes_mac_to_str(mac: bytes) -> str:
 
 
 @lru_cache(maxsize=512)
-def make_bluez_details(address: str, adapter: str) -> dict[str, Any]:
-    """Make the BlueZ details dict for a raw advertisement."""
+def make_bluez_details(
+    address: str, adapter: str, address_type: int = BDADDR_LE_PUBLIC
+) -> dict[str, Any]:
+    """Make the details dict for a raw advert, with BlueZ's props.AddressType."""
     base_path = f"/org/bluez/{adapter}"
+    random = address_type == BDADDR_LE_RANDOM
     return {
         "path": f"{base_path}/dev_{address.replace(':', '_')}",
+        "address_type": BDADDR_LE_RANDOM if random else BDADDR_LE_PUBLIC,
         "props": {
             "Adapter": base_path,
+            "AddressType": "random" if random else "public",
         },
     }
 
@@ -528,6 +542,13 @@ class BluetoothMGMTProtocol:
                     response_data = header[9:frame_end] if param_len > 3 else b""
                     future.set_result((status, response_data))
             return
+        elif event_code == MGMT_EV_DISCOVERING:
+            # Params: address type (1 byte), discovering (1 byte).
+            if param_len < 2:
+                self._log_malformed(header, frame_end)
+            elif (scanner := self._scanners.get(controller_idx)) is not None:
+                scanner._async_on_discovering(header[7] != 0)
+            return
         elif event_code == MGMT_EV_NEW_LONG_TERM_KEY:
             self._handle_new_long_term_key(controller_idx, header[6:frame_end])
             return
@@ -552,23 +573,34 @@ class BluetoothMGMTProtocol:
         rssi = header[parse_offset + 7]
         if rssi > 127:
             rssi -= 256
+        address_type = header[parse_offset + 6]
         # Adapt the raw BlueZ advertisement onto the generic ingestion path.
-        # The BlueZ-specific bits (MAC byte order, object path) live here in
-        # the channel rather than on the scanner classes, which only expose the
-        # platform-agnostic _async_on_raw_advertisement. Both are cached per
-        # device under an integer key, so a repeat advertisement builds no
-        # address bytes or cache-key tuples.
+        # The BlueZ-specific bits (MAC byte order, object path, address type)
+        # live here in the channel rather than on the scanner classes, which
+        # only expose the platform-agnostic _async_on_raw_advertisement. Both
+        # are cached per device under an integer key, so a repeat
+        # advertisement builds no address bytes or cache-key tuples.
+        # Key layout, 64 bits: controller index (bits 63-49, 15 bits), LE
+        # random address flag (bit 48; make_bluez_details maps every other
+        # type to public, so one bit covers its output), address (bits 47-0).
+        # A controller index past 15 bits would collide, so it is not cached.
         key = controller_idx
+        key = (key << 1) | (address_type == _BDADDR_LE_RANDOM)
         for i in range(parse_offset + 5, parse_offset - 1, -1):
             key = (key << 8) | header[i]
         adapter = scanner.adapter
-        device = self._devices.get(key)
+        device = self._devices.get(key) if controller_idx <= 0x7FFF else None
         if device is None or device[2] is not adapter:
             address_str = bytes_mac_to_str(header[parse_offset : parse_offset + 6])
-            device = (address_str, make_bluez_details(address_str, adapter), adapter)
-            if len(self._devices) >= _MAX_CACHED_DEVICES:
-                self._devices.clear()
-            self._devices[key] = device
+            device = (
+                address_str,
+                make_bluez_details(address_str, adapter, address_type),
+                adapter,
+            )
+            if controller_idx <= 0x7FFF:
+                if len(self._devices) >= _MAX_CACHED_DEVICES:
+                    self._devices.clear()
+                self._devices[key] = device
         # The advertising data payload starts at +14.
         scanner._async_on_raw_advertisement(
             device[0],
@@ -961,14 +993,19 @@ class MGMTBluetoothCtl:
         """
         Stop LE discovery on an adapter over the management socket.
 
-        Only MGMT_STATUS_SUCCESS means discovery actually stopped. Unlike start,
-        a BUSY status here means the kernel did NOT stop discovery (e.g. another
-        mgmt client is still discovering), so it is not treated as success.
+        MGMT_STATUS_SUCCESS means discovery stopped, and REJECTED means it was
+        not running (the kernel window had already ended), so both count as
+        stopped. Unlike start, a BUSY status here means the kernel did NOT stop
+        discovery (e.g. another mgmt client is still discovering), so it is not
+        treated as success.
         """
         result = await self._send_command_await(
             MGMT_OP_STOP_DISCOVERY, adapter_idx, DISCOVERY_PACK(SCAN_TYPE_LE)
         )
-        if _command_succeeded(result):
+        if result is not None and result[0] in (
+            MGMT_STATUS_SUCCESS,
+            MGMT_STATUS_REJECTED,
+        ):
             return True
         # Best-effort cleanup on a shared socket, so this stays at debug, but
         # log the no-response case too for parity with the other wrappers.

@@ -40,8 +40,10 @@ cdef unsigned short MGMT_EV_NEW_LONG_TERM_KEY
 cdef unsigned short MGMT_EV_USER_CONFIRM_REQUEST
 cdef unsigned short MGMT_EV_USER_PASSKEY_REQUEST
 cdef unsigned short MGMT_EV_AUTH_FAILED
+cdef unsigned short MGMT_EV_DISCOVERING
 cdef unsigned int _MAX_READS_PER_WAKEUP
 cdef Py_ssize_t _MAX_CACHED_DEVICES
+cdef unsigned char _BDADDR_LE_RANDOM
 cdef unsigned int HEADER_SIZE
 cdef Py_ssize_t _RECV_SIZE
 
@@ -80,6 +82,7 @@ cdef class BluetoothMGMTProtocol:
         frame_end="unsigned int",
         rssi="short",
         parse_offset="unsigned short",
+        address_type="unsigned char",
         address_str=str,
         scanner=BaseHaScanner,
         opcode="unsigned short",
