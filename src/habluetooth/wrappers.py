@@ -459,12 +459,23 @@ class HaBleakClientWrapper(BleakClient):
         session delivers each notification again after the next reconnect.
         """
         if backend is not self._disconnecting_backend:
-            self.__manager._async_add_background_task(
-                self._async_release_bluez_bus(backend),
-                f"{self.__address} release D-Bus connection",
-            )
+            self._schedule_bluez_release(backend)
         if callback is not None:
             callback(self)
+
+    def _schedule_bluez_release(self, backend: BaseBleakClient) -> None:
+        """Schedule closing a dropped BlueZ backend's D-Bus connection."""
+        if self.__manager.shutdown:
+            # The manager already cancelled its background tasks; a task
+            # scheduled now would outlive it. The bus goes with the process.
+            _LOGGER.debug(
+                "%s: shutdown; not releasing the D-Bus connection", self.__address
+            )
+            return
+        self.__manager._async_add_background_task(
+            self._async_release_bluez_bus(backend),
+            f"{self.__address} release D-Bus connection",
+        )
 
     async def _async_release_bluez_bus(self, backend: BaseBleakClient) -> None:
         """Close the D-Bus connection of a backend whose device is gone."""
@@ -587,6 +598,10 @@ class HaBleakClientWrapper(BleakClient):
                         self.__disconnected_callback, backend
                     )
                 )
+                if not backend.is_connected:
+                    # It dropped before the release was armed, so its
+                    # callback has already fired without one.
+                    self._schedule_bluez_release(backend)
             if manager.async_scanner_by_source(scanner.source) is not scanner:
                 await self._async_abort_unregistered_mid_connect(scanner)
             self._track(scanner, device)
@@ -888,6 +903,10 @@ class HaBleakClientWrapper(BleakClient):
             # A raise may leave the link up; keep the client tracked then so
             # scanner unregister can still tear it down.
             self._untrack_if_down()
+            if self._backend_id == BleakBackend.BLUEZ_DBUS and not backend.is_connected:
+                # A drop during this call had its release suppressed; make
+                # sure the bus still goes. Releasing twice is a no-op.
+                self._schedule_bluez_release(backend)
             raise
         finally:
             if self._disconnecting_backend is backend:
