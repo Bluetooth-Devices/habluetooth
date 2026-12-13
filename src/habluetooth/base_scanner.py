@@ -654,7 +654,6 @@ class BaseHaScanner:
         # No raw bytes, so the unchanged-raw shortcut cannot reuse this record
         self._replace_merged_data(prev_info, [], {}, {}, None)
         self._fresh_advertisement_data.pop(address, None)
-        self._fresh_advertisement_data.pop(address, None)
 
     def _async_on_raw_advertisement(
         self,
@@ -791,7 +790,10 @@ class BaseHaScanner:
                 prev_info.manufacturer_data, manufacturer_data
             )
 
-            if (fresh := self._fresh_advertisement_data.get(address)) is not None:
+            if (
+                raw is not None
+                and (fresh := self._fresh_advertisement_data.get(address)) is not None
+            ):
                 # Some merged key was not seen since the last rotation.
                 fresh_uuids, fresh_service_data, fresh_manufacturer_data = fresh
                 fresh_uuids.update(service_uuids)
@@ -870,9 +872,9 @@ class BaseHaScanner:
             fresh_service_data = set(parsed[2])
             fresh_manufacturer_data = set(parsed[3])
             if (
-                len(fresh_uuids) == len(service_uuids)
-                and len(fresh_service_data) == len(service_data)
-                and len(fresh_manufacturer_data) == len(manufacturer_data)
+                fresh_uuids == set(service_uuids)
+                and fresh_service_data == service_data.keys()
+                and fresh_manufacturer_data == manufacturer_data.keys()
             ):
                 # The last packet holds every merged key.
                 fresh_advertisement_data.pop(address, None)

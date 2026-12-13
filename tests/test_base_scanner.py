@@ -1947,6 +1947,33 @@ async def test_rotation_drops_restored_junk(saved_raw: bytes) -> None:
 
 @pytest.mark.usefixtures("enable_bluetooth")
 @pytest.mark.asyncio
+async def test_rotation_drops_restored_key_of_same_count() -> None:
+    """A restored stale UUID goes even when the live packet has as many UUIDs."""
+    history = DiscoveredDeviceAdvertisementData(
+        connectable=False,
+        expire_seconds=FALLBACK_MAXIMUM_STALE_ADVERTISEMENT_SECONDS,
+        discovered_device_advertisement_datas={
+            _ROTATING_ADDRESS: (
+                _ROTATING_DEVICE,
+                generate_advertisement_data(
+                    service_uuids=[_uuid16(0x1234)],
+                    manufacturer_data={0x0A: b"\x01"},
+                ),
+            )
+        },
+        discovered_device_timestamps={_ROTATING_ADDRESS: monotonic_time_coarse()},
+        discovered_device_raw={_ROTATING_ADDRESS: _CLEAN_PACKET},
+    )
+    with _registered_scanner() as scanner:
+        scanner.restore_discovered_devices(history)
+        for _ in range(2):
+            _send(scanner, _CLEAN_PACKET)
+            _rotate(scanner)
+        assert _merged_keys(scanner) == _CLEAN_KEYS
+
+
+@pytest.mark.usefixtures("enable_bluetooth")
+@pytest.mark.asyncio
 async def test_expired_and_cleared_devices_drop_fresh_data() -> None:
     """Expiring a device or clearing its merge history forgets its fresh data."""
     with _registered_scanner() as scanner:
