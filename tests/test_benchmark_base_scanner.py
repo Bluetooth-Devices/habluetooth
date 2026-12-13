@@ -2,15 +2,14 @@
 
 from __future__ import annotations
 
-import asyncio
+import socket
+import sys
 from typing import TYPE_CHECKING
-from unittest.mock import MagicMock
 
 import pytest
 from bluetooth_data_tools import monotonic_time_coarse
 
 from habluetooth import BaseHaRemoteScanner, HaBluetoothConnector, get_manager
-from habluetooth.channels.bluez import BluetoothMGMTProtocol
 from habluetooth.models import BluetoothScanningMode, BluetoothServiceInfoBleak
 from habluetooth.scanner_bleak import HaScanner
 
@@ -19,14 +18,26 @@ from . import (
     generate_advertisement_data,
     generate_ble_device,
 )
+from .channels.mgmt_helpers import (
+    device_found_frame,
+    make_protocol,
+    start_socket_reader,
+)
 
 if TYPE_CHECKING:
+    from collections.abc import Callable
+
     from bleak.backends.scanner import AdvertisementData
     from pytest_codspeed import BenchmarkFixture
 
     from habluetooth.base_scanner import BaseHaScanner
+    from habluetooth.channels.bluez import BluetoothMGMTProtocol
 
 pytestmark = pytest.mark.timeout(60)
+
+_needs_unix_dgram = pytest.mark.skipif(
+    sys.platform == "win32", reason="AF_UNIX datagram is POSIX only"
+)
 
 
 @pytest.mark.usefixtures("enable_bluetooth")
@@ -1101,105 +1112,116 @@ async def test_inject_100_bleak_changed_advertisements(
     unsetup()
 
 
+# AD data: flags + local name + manufacturer data (company 0x0001, data 0xaa)
+_BLUEZ_AD_DATA = b"\x02\x01\x06\x08\x09TestDev\x04\xff\x01\x00\xaa"
+
+
+def _bluez_socket_reader(
+    dgram_pair: Callable[[], tuple[socket.socket, socket.socket]],
+    scanner: BaseHaScanner,
+) -> tuple[BluetoothMGMTProtocol, socket.socket, Callable[[], None]]:
+    """Return a protocol reading a datagram socket, its peer and its reader."""
+    ours, peer = dgram_pair()
+    ours.setblocking(False)
+    peer.setsockopt(socket.SOL_SOCKET, socket.SO_SNDBUF, 1 << 20)
+    ours.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 1 << 20)
+    protocol = make_protocol({0: scanner}, sock=ours)
+    # Registered as production does, so the compiled build reads with C recv.
+    return protocol, peer, start_socket_reader(protocol)
+
+
+@_needs_unix_dgram
 @pytest.mark.usefixtures("enable_bluetooth")
 @pytest.mark.asyncio
 async def test_inject_100_bluez_raw_end_to_end_unchanged(
     benchmark: BenchmarkFixture,
+    dgram_pair: Callable[[], tuple[socket.socket, socket.socket]],
 ) -> None:
     """Test 100 unchanged advertisements through full BlueZ MGMT protocol path."""
     manager = get_manager()
-    loop = asyncio.get_running_loop()
 
     scanner = HaScanner(BluetoothScanningMode.ACTIVE, "hci0", "AA:BB:CC:DD:EE:FF")
     scanner.async_setup()
     cancel = manager.async_register_scanner(scanner)
-
-    scanners: dict[int, BaseHaScanner] = {0: scanner}
-    future: asyncio.Future[None] = loop.create_future()
-    mock_sock = MagicMock()
-    protocol = BluetoothMGMTProtocol(
-        future, scanners, lambda: None, lambda: False, mock_sock, {}
-    )
-
-    # Build a DEVICE_FOUND MGMT packet
-    # AD data: flags + local name + manufacturer data
-    ad_data = (
-        b"\x02\x01\x06"  # Flags
-        b"\x08\x09TestDev"  # Complete Local Name = "TestDev"
-        b"\x04\xff\x01\x00\xaa"  # Manufacturer data: company 0x0001, data 0xaa
-    )
-    param_len = 6 + 1 + 1 + 4 + 2 + len(ad_data)
-    packet = (
-        b"\x12\x00"  # DEVICE_FOUND event
-        b"\x00\x00"  # controller_idx = 0
-        + param_len.to_bytes(2, "little")
-        + b"\xaa\xbb\xcc\xdd\xee\xff"  # address
-        + b"\x01"  # address_type
-        + b"\xc4"  # rssi = -60
-        + b"\x00\x00\x00\x00"  # flags
-        + len(ad_data).to_bytes(2, "little")
-        + ad_data
-    )
+    protocol, peer, reader = _bluez_socket_reader(dgram_pair, scanner)
+    packet = device_found_frame("FF:EE:DD:CC:BB:AA", -60, _BLUEZ_AD_DATA)
 
     # Seed first advertisement
-    protocol.data_received(packet)
+    peer.send(packet)
+    reader()
 
     @benchmark
     def run():
         for _ in range(100):
-            protocol.data_received(packet)
+            peer.send(packet)
+        # 64 + 36 messages, ending on the read that finds the socket empty.
+        reader()
+        reader()
 
+    protocol.close()
     cancel()
 
 
+@_needs_unix_dgram
 @pytest.mark.usefixtures("enable_bluetooth")
 @pytest.mark.asyncio
 async def test_inject_100_bluez_raw_end_to_end_changed(
     benchmark: BenchmarkFixture,
+    dgram_pair: Callable[[], tuple[socket.socket, socket.socket]],
 ) -> None:
     """Test 100 changed advertisements through full BlueZ MGMT protocol path."""
     manager = get_manager()
-    loop = asyncio.get_running_loop()
 
     scanner = HaScanner(BluetoothScanningMode.ACTIVE, "hci0", "AA:BB:CC:DD:EE:FF")
     scanner.async_setup()
     cancel = manager.async_register_scanner(scanner)
-
-    scanners: dict[int, BaseHaScanner] = {0: scanner}
-    future: asyncio.Future[None] = loop.create_future()
-    mock_sock = MagicMock()
-    protocol = BluetoothMGMTProtocol(
-        future, scanners, lambda: None, lambda: False, mock_sock, {}
-    )
-
-    # Build 100 different DEVICE_FOUND MGMT packets with varying manufacturer data
-    packets: list[bytes] = []
-    for i in range(100):
-        ad_data = (
-            b"\x02\x01\x06"  # Flags
-            b"\x08\x09TestDev"  # Complete Local Name = "TestDev"
-            b"\x04\xff\x01\x00"  # Manufacturer data header: company 0x0001
-            + bytes((i,))  # Varying data byte
-        )
-        param_len = 6 + 1 + 1 + 4 + 2 + len(ad_data)
-        packet = (
-            b"\x12\x00"  # DEVICE_FOUND event
-            b"\x00\x00"  # controller_idx = 0
-            + param_len.to_bytes(2, "little")
-            + b"\xaa\xbb\xcc\xdd\xee\xff"  # address
-            + b"\x01"  # address_type
-            + b"\xc4"  # rssi = -60
-            + b"\x00\x00\x00\x00"  # flags
-            + len(ad_data).to_bytes(2, "little")
-            + ad_data
-        )
-        packets.append(packet)
+    protocol, peer, reader = _bluez_socket_reader(dgram_pair, scanner)
+    # 100 DEVICE_FOUND packets with a varying manufacturer data byte
+    packets = [
+        device_found_frame("FF:EE:DD:CC:BB:AA", -60, _BLUEZ_AD_DATA[:-1] + bytes((i,)))
+        for i in range(100)
+    ]
 
     @benchmark
     def run():
         for packet in packets:
-            protocol.data_received(packet)
+            peer.send(packet)
+        reader()
+        reader()
 
+    protocol.close()
+    cancel()
+
+
+@_needs_unix_dgram
+@pytest.mark.usefixtures("enable_bluetooth")
+@pytest.mark.asyncio
+async def test_read_32_bluez_raw_from_socket(
+    benchmark: BenchmarkFixture,
+    dgram_pair: Callable[[], tuple[socket.socket, socket.socket]],
+) -> None:
+    """Test draining 32 queued DEVICE_FOUND messages from the mgmt socket."""
+    manager = get_manager()
+
+    scanner = HaScanner(BluetoothScanningMode.ACTIVE, "hci0", "AA:BB:CC:DD:EE:FF")
+    scanner.async_setup()
+    cancel = manager.async_register_scanner(scanner)
+    protocol, peer, reader = _bluez_socket_reader(dgram_pair, scanner)
+    packet = device_found_frame("FF:EE:DD:CC:BB:AA", -60, _BLUEZ_AD_DATA)
+
+    # Seed first advertisement
+    peer.send(packet)
+    reader()
+
+    # Each round queues 32 messages and drains them in one wake-up, ending on
+    # the read that finds the socket empty, as a burst does in production.
+    @benchmark
+    def run():
+        for _ in range(32):
+            peer.send(packet)
+        reader()
+
+    protocol.close()
     cancel()
 
 

@@ -637,8 +637,8 @@ class HaScanner(BaseHaScanner):
         protocol = getattr(mgmt_ctl, "protocol", None) if mgmt_ctl else None
         if protocol is None:
             return f"MGMT side channel registered at hci{idx} but protocol down"
-        if protocol.transport is None:
-            return f"MGMT side channel registered at hci{idx} but transport closed"
+        if not protocol.connected:
+            return f"MGMT side channel registered at hci{idx} but socket closed"
         return f"MGMT side channel feeding hci{idx}"
 
     def _async_scanner_watchdog(self) -> None:

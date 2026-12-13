@@ -1,4 +1,4 @@
-__version__ = "8.1.0"
+__version__ = "8.1.1"
 
 from bleak_retry_connector import Allocations
 

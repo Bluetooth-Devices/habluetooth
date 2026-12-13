@@ -1,5 +1,28 @@
 # Changelog
 
+## v8.1.1 (2026-12-13)
+
+### Bug fixes
+
+
+- Release the bluez d-bus connection right after a drop ([`86172b8`](https://github.com/Bluetooth-Devices/habluetooth/commit/86172b88090120411ae8f8214a2479a7c89b8284))
+
+
+- Treat enomem on load conn params as applied ([`3dd6bfe`](https://github.com/Bluetooth-Devices/habluetooth/commit/3dd6bfe642ceca26bab6f5e0afcc60c0aa41a15e))
+
+
+- Give the mgmt passive monitor the flags patterns ([`bf624f5`](https://github.com/Bluetooth-Devices/habluetooth/commit/bf624f5b02f0e8d74d4a4112c55ab1f2a2bb98fe))
+
+
+- Keep the le address type of mgmt advertisements ([`7cf7e70`](https://github.com/Bluetooth-Devices/habluetooth/commit/7cf7e7065e57f80befeda3ca4e27a67252cd7576))
+
+
+- Start the next mgmt discovery window when the kernel ends one ([`2ed5a37`](https://github.com/Bluetooth-Devices/habluetooth/commit/2ed5a372ba955171292b6f39b5f7f64d073426f9))
+
+
+- Release the bluez d-bus connection after an unexpected disconnect ([`509d920`](https://github.com/Bluetooth-Devices/habluetooth/commit/509d92080f909ff31cec9b7c6b8617b6b4701773))
+
+
 ## v8.1.0 (2026-12-13)
 
 ### Features
