@@ -15,6 +15,8 @@ from btsocket import btmgmt_socket
 from btsocket.btmgmt_socket import BluetoothSocketError
 
 from ..const import (
+    BDADDR_LE_PUBLIC,
+    BDADDR_LE_RANDOM,
     FAST_CONN_LATENCY,
     FAST_CONN_TIMEOUT,
     FAST_MAX_CONN_INTERVAL,
@@ -254,13 +256,18 @@ def bytes_mac_to_str(mac: bytes) -> str:
 
 
 @lru_cache(maxsize=512)
-def make_bluez_details(address: str, adapter: str) -> dict[str, Any]:
-    """Make the BlueZ details dict for a raw advertisement."""
+def make_bluez_details(
+    address: str, adapter: str, address_type: int = BDADDR_LE_PUBLIC
+) -> dict[str, Any]:
+    """Make the details dict for a raw advert, with BlueZ's props.AddressType."""
     base_path = f"/org/bluez/{adapter}"
+    random = address_type == BDADDR_LE_RANDOM
     return {
         "path": f"{base_path}/dev_{address.replace(':', '_')}",
+        "address_type": BDADDR_LE_RANDOM if random else BDADDR_LE_PUBLIC,
         "props": {
             "Adapter": base_path,
+            "AddressType": "random" if random else "public",
         },
     }
 
@@ -467,11 +474,12 @@ class BluetoothMGMTProtocol:
                 self._remove_from_buffer()
                 continue
             address = header[parse_offset : parse_offset + 6]
+            address_type = header[parse_offset + 6]
             rssi = header[parse_offset + 7]
             if rssi > 127:
                 rssi -= 256
 
-            # Skip address_type (+6), flags (+8..+11) and AD_Data_Length
+            # Skip flags (+8..+11) and AD_Data_Length
             # (+12..+13); the advertising data payload starts at +14.
             data = header[parse_offset + 14 : self._pos]
             self._remove_from_buffer()
@@ -486,7 +494,7 @@ class BluetoothMGMTProtocol:
                     address_str,
                     rssi,
                     data,
-                    make_bluez_details(address_str, scanner.adapter),
+                    make_bluez_details(address_str, scanner.adapter, address_type),
                     monotonic_time_coarse(),
                 )
 
