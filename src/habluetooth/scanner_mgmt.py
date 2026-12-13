@@ -222,11 +222,13 @@ class HaScannerMgmt(BaseHaScanner):
         """
         if discovering:
             return
-        if self._started and self.current_mode is BluetoothScanningMode.ACTIVE:
+        active = self._started and self.current_mode is BluetoothScanningMode.ACTIVE
+        if active:
             self.scanning = False
-        # Always queue the resume: the lock orders it after any start, stop or
-        # restart in flight, and it checks the state once it holds the lock.
-        self._create_background_task(self._async_resume_discovery())
+        if active or self._start_stop_lock.locked():
+            # The lock orders the resume after any start, stop or restart in
+            # flight, and it checks the state once it holds the lock.
+            self._create_background_task(self._async_resume_discovery())
 
     async def _async_resume_discovery(self) -> None:
         """Start discovery again under the start/stop lock."""

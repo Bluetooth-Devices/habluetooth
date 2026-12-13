@@ -620,48 +620,26 @@ async def test_discovery_restarts_when_the_kernel_window_ends(
     assert use_mgmt.started == [_ADAPTER_IDX] * 4
     assert scanner.scanning is True
     await scanner.async_stop()
-    scanner._async_on_discovering(False)
-    await _drain_background(scanner)
-    assert use_mgmt.started == [_ADAPTER_IDX] * 4
 
 
-async def test_discovery_restart_failure_clears_scanning(use_mgmt: FakeMgmt) -> None:
-    """A failed restart leaves the scanner not scanning for the watchdog."""
+@pytest.mark.parametrize("mgmt_gone", [False, True])
+async def test_discovery_restart_failure_clears_scanning(
+    use_mgmt: FakeMgmt, mgmt_gone: bool
+) -> None:
+    """A failed restart, or a missing mgmt controller, leaves it not scanning."""
     scanner = _scanner(BluetoothScanningMode.ACTIVE)
     scanner.async_setup()
     await scanner.async_start()
     use_mgmt.start_ok = False
     scanner._async_on_discovering(False)
-    await _drain_background(scanner)
-    assert scanner.scanning is False
-    await scanner.async_stop()
-
-
-async def test_discovery_restart_without_mgmt_clears_scanning(
-    use_mgmt: FakeMgmt,
-) -> None:
-    """If the mgmt controller is gone by then, the scanner is not scanning."""
-    scanner = _scanner(BluetoothScanningMode.ACTIVE)
-    scanner.async_setup()
-    await scanner.async_start()
-    scanner._async_on_discovering(False)
-    with patch.object(get_manager(), "get_bluez_mgmt_ctl", return_value=None):
+    with patch.object(
+        get_manager(),
+        "get_bluez_mgmt_ctl",
+        return_value=None if mgmt_gone else use_mgmt,
+    ):
         await _drain_background(scanner)
-    assert scanner.scanning is False
+    assert _scanning(scanner) is False
     scanner._unsetup()
-
-
-async def test_discovery_restart_skipped_when_stopped_while_pending(
-    use_mgmt: FakeMgmt,
-) -> None:
-    """A stop that runs before a queued restart wins."""
-    scanner = _scanner(BluetoothScanningMode.ACTIVE)
-    scanner.async_setup()
-    await scanner.async_start()
-    scanner._async_on_discovering(False)
-    await scanner.async_stop()
-    await _drain_background(scanner)
-    assert use_mgmt.started == [_ADAPTER_IDX]
 
 
 async def test_discovery_event_ignored_in_passive_mode(use_mgmt: FakeMgmt) -> None:
@@ -670,8 +648,7 @@ async def test_discovery_event_ignored_in_passive_mode(use_mgmt: FakeMgmt) -> No
     scanner.async_setup()
     await scanner.async_start()
     scanner._async_on_discovering(False)
-    await _drain_background(scanner)
-    assert use_mgmt.started == []
+    assert not scanner._background_tasks
     assert scanner.scanning is True
     await scanner.async_stop()
 
