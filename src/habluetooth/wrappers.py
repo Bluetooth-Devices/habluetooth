@@ -12,6 +12,7 @@ from functools import partial
 from typing import TYPE_CHECKING, Any, Final, Literal, NoReturn, Self, overload
 
 from bleak import BleakClient, BleakError, normalize_uuid_str
+from bleak.backends import BleakBackend
 from bleak.backends.client import BaseBleakClient, get_platform_client_backend_type
 from bleak.backends.device import BLEDevice
 from bleak_retry_connector import (
@@ -33,6 +34,13 @@ from .models import BluetoothReachabilityIntent
 FILTER_UUIDS: Final = "UUIDs"
 _LOGGER = logging.getLogger(__name__)
 
+# How long a dropped BlueZ backend keeps its D-Bus connection before it is
+# released. bleak's GATT read/write loops poll on InProgress and assert the bus
+# between polls, so releasing it under them raises AssertionError in the
+# caller. Once the device is gone BlueZ answers the next poll with an error,
+# so in-flight operations fail with BleakDBusError well within this window.
+_BLUEZ_BUS_RELEASE_DELAY: Final = 5.0
+
 
 def _get_device_address_type(device: BLEDevice) -> int:
     """
@@ -53,7 +61,6 @@ def _get_device_address_type(device: BLEDevice) -> int:
 if TYPE_CHECKING:
     from collections.abc import AsyncGenerator, Callable
 
-    from bleak.backends import BleakBackend
     from bleak.backends.scanner import (
         AdvertisementData,
         AdvertisementDataCallback,
@@ -337,6 +344,9 @@ class HaBleakClientWrapper(BleakClient):
         # we skip super().__init__() it is never set. The real backend is not
         # chosen until connect(), so seed with "" and update there.
         self._backend_id: BleakBackend | str = ""
+        # The backend a disconnect() call is tearing down, so its own
+        # disconnected callback does not schedule a second teardown.
+        self._disconnecting_backend: BaseBleakClient | None = None
 
     @property
     def is_connected(self) -> bool:
@@ -403,14 +413,18 @@ class HaBleakClientWrapper(BleakClient):
     ) -> None:
         """Set the disconnect callback."""
         self.__disconnected_callback = callback
-        if self._backend:
-            self._backend.set_disconnected_callback(
-                self._make_disconnected_callback(callback),
+        if backend := self._backend:
+            backend.set_disconnected_callback(
+                self._make_disconnected_callback(
+                    callback, backend if backend.is_connected else None
+                ),
                 **kwargs,
             )
 
     def _make_disconnected_callback(
-        self, callback: Callable[[BleakClient], None] | None
+        self,
+        callback: Callable[[BleakClient], None] | None,
+        release_backend: BaseBleakClient | None = None,
     ) -> Callable[[], None] | None:
         """
         Make the disconnected callback.
@@ -425,8 +439,74 @@ class HaBleakClientWrapper(BleakClient):
         To make this work we need to wrap the callback in a partial
         that passes the BleakClientWrapper instance as the first
         argument.
+
+        With release_backend, a local BlueZ backend also gets its D-Bus
+        connection released when the device drops, see
+        _on_bluez_disconnected. Pass it only once that backend's connect()
+        has succeeded: bleak fires the callback during its internal
+        le-connection-abort-by-local retry, which reuses the backend.
         """
+        if release_backend is not None and self._backend_id == BleakBackend.BLUEZ_DBUS:
+            return partial(self._on_bluez_disconnected, release_backend, callback)
         return None if callback is None else partial(callback, self)
+
+    def _on_bluez_disconnected(
+        self,
+        backend: BaseBleakClient,
+        callback: Callable[[BleakClient], None] | None,
+    ) -> None:
+        """
+        Release the D-Bus connection of a BlueZ backend whose device dropped.
+
+        Since hbldh/bleak#1923 the BlueZ backend only closes its private
+        D-Bus connection in disconnect(). Callers like bleak-retry-connector
+        make a new client on every reconnect and never disconnect the one
+        that dropped, so each drop would leak a system bus connection along
+        with the notify sessions BlueZ keeps for it, and every leaked
+        session delivers each notification again after the next reconnect.
+        """
+        if backend is not self._disconnecting_backend:
+            self._schedule_bluez_release(backend)
+        if callback is not None:
+            callback(self)
+
+    def _schedule_bluez_release(self, backend: BaseBleakClient) -> None:
+        """Schedule closing a dropped BlueZ backend's D-Bus connection."""
+        if self.__manager.shutdown:
+            # The manager already cancelled its background tasks; a task
+            # scheduled now would outlive it. The bus goes with the process.
+            _LOGGER.debug(
+                "%s: shutdown; not releasing the D-Bus connection", self.__address
+            )
+            return
+        self.__manager._async_add_background_task(
+            self._async_release_bluez_bus(backend),
+            f"{self.__address} release D-Bus connection",
+        )
+
+    async def _async_release_bluez_bus(self, backend: BaseBleakClient) -> None:
+        """Close the D-Bus connection of a backend whose device is gone."""
+        # Let GATT operations still polling on this bus fail with their own
+        # BleakError first; see _BLUEZ_BUS_RELEASE_DELAY.
+        await asyncio.sleep(_BLUEZ_BUS_RELEASE_DELAY)
+        try:
+            # With the device gone this skips the D-Bus Disconnect call and
+            # only closes the bus.
+            await backend.disconnect()
+        except (EOFError, BleakError):
+            # A call still in flight on the dead bus fails with EOFError;
+            # nothing is left to tear down either way.
+            _LOGGER.debug(
+                "%s: error releasing the D-Bus connection",
+                self.__address,
+                exc_info=True,
+            )
+        except Exception:  # pylint: disable=broad-except
+            _LOGGER.warning(
+                "%s: unexpected error releasing the D-Bus connection",
+                self.__address,
+                exc_info=True,
+            )
 
     async def connect(self, **kwargs: Any) -> None:  # noqa: C901
         """Connect to the specified GATT server."""
@@ -453,7 +533,7 @@ class HaBleakClientWrapper(BleakClient):
         device = wrapped_backend.device
         scanner = wrapped_backend.scanner
         self._backend_id = wrapped_backend.backend_name
-        self._backend = wrapped_backend.client(
+        self._backend = backend = wrapped_backend.client(
             device,
             disconnected_callback=self._make_disconnected_callback(
                 self.__disconnected_callback
@@ -520,6 +600,18 @@ class HaBleakClientWrapper(BleakClient):
 
         # Load medium connection parameters after successful connection
         if connected:
+            if self._backend_id == BleakBackend.BLUEZ_DBUS:
+                # Arm the D-Bus release only now: bleak fires the callback
+                # during its le-connection-abort-by-local retry in connect().
+                backend.set_disconnected_callback(
+                    self._make_disconnected_callback(
+                        self.__disconnected_callback, backend
+                    )
+                )
+                if not backend.is_connected:
+                    # It dropped before the release was armed, so its
+                    # callback has already fired without one.
+                    self._schedule_bluez_release(backend)
             if manager.async_scanner_by_source(scanner.source) is not scanner:
                 await self._async_abort_unregistered_mid_connect(scanner)
             self._track(scanner, device)
@@ -814,11 +906,19 @@ class HaBleakClientWrapper(BleakClient):
             # earlier failed teardown.
             self._untrack()
             return
+        self._disconnecting_backend = backend = self._backend
         try:
-            await self._backend.disconnect()
+            await backend.disconnect()
         except BaseException:
             # A raise may leave the link up; keep the client tracked then so
             # scanner unregister can still tear it down.
             self._untrack_if_down()
+            if self._backend_id == BleakBackend.BLUEZ_DBUS and not backend.is_connected:
+                # A drop during this call had its release suppressed; make
+                # sure the bus still goes. Releasing twice is a no-op.
+                self._schedule_bluez_release(backend)
             raise
+        finally:
+            if self._disconnecting_backend is backend:
+                self._disconnecting_backend = None
         self._untrack()
