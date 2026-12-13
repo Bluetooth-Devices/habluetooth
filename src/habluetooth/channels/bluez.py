@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import errno
 import logging
 from asyncio import timeout as asyncio_timeout
 from contextlib import asynccontextmanager
@@ -10,11 +11,14 @@ from struct import Struct
 from struct import error as struct_error
 from typing import TYPE_CHECKING, Any, cast
 
+from bleak.assigned_numbers import AdvertisementDataType
 from bluetooth_data_tools import monotonic_time_coarse
 from btsocket import btmgmt_socket
 from btsocket.btmgmt_socket import BluetoothSocketError
 
 from ..const import (
+    BDADDR_LE_PUBLIC,
+    BDADDR_LE_RANDOM,
     FAST_CONN_LATENCY,
     FAST_CONN_TIMEOUT,
     FAST_MAX_CONN_INTERVAL,
@@ -23,6 +27,7 @@ from ..const import (
     MEDIUM_CONN_TIMEOUT,
     MEDIUM_MAX_CONN_INTERVAL,
     MEDIUM_MIN_CONN_INTERVAL,
+    PASSIVE_SCAN_FLAGS,
     ConnectParams,
 )
 
@@ -33,6 +38,10 @@ if TYPE_CHECKING:
     from ..base_scanner import BaseHaScanner
 
 _LOGGER = logging.getLogger(__name__)
+
+# Seconds between ENOMEM warnings for load conn params on one adapter.
+CONN_PARAM_ENOMEM_WARN_INTERVAL = 3600.0
+
 _int = int
 _bytes = bytes
 # Everything is little endian
@@ -65,6 +74,8 @@ MGMT_EV_NEW_LONG_TERM_KEY = 0x000A
 MGMT_EV_USER_CONFIRM_REQUEST = 0x000F
 MGMT_EV_USER_PASSKEY_REQUEST = 0x0010
 MGMT_EV_AUTH_FAILED = 0x0011
+# Discovery started or stopped on a controller, by any mgmt client.
+MGMT_EV_DISCOVERING = 0x0013
 MGMT_OP_USER_CONFIRM_REPLY = 0x001C
 MGMT_OP_USER_CONFIRM_NEG_REPLY = 0x001D
 MGMT_OP_USER_PASSKEY_REPLY = 0x001E
@@ -80,6 +91,9 @@ MGMT_STATUS_SUCCESS = 0x00
 # device-found events are still delivered to every open socket, so we treat it
 # as success for our purposes.
 MGMT_STATUS_BUSY = 0x0A
+# Rejected: for Stop Discovery, discovery was not running (the kernel window
+# already ended), so the stop has nothing left to do.
+MGMT_STATUS_REJECTED = 0x0B
 # Not Powered, Invalid Index and Permission Denied are used by the capability
 # check, see MGMTBluetoothCtl._has_mgmt_capabilities_from_status.
 MGMT_STATUS_NOT_POWERED = 0x0F
@@ -98,6 +112,15 @@ DISCOVERY_PACK = DISCOVERY_STRUCT.pack
 MONITOR_HANDLE_STRUCT = Struct("<H")
 MONITOR_HANDLE_PACK = MONITOR_HANDLE_STRUCT.pack
 MONITOR_HANDLE_UNPACK = MONITOR_HANDLE_STRUCT.unpack
+# One mgmt_adv_pattern: AD type, offset, length, then a fixed 31-byte value.
+ADV_PATTERN_STRUCT = Struct("<BBB31s")
+# ADD_ADV_PATTERNS_MONITOR parameters: pattern count, then the patterns. The
+# kernel rejects a monitor without patterns (INVALID_PARAMS), and mgmt has no
+# match-all, so match the FLAGS values HaScanner's passive scan uses.
+PASSIVE_MONITOR_PATTERNS = bytes((len(PASSIVE_SCAN_FLAGS),)) + b"".join(
+    ADV_PATTERN_STRUCT.pack(AdvertisementDataType.FLAGS, 0, 1, bytes((flags,)))
+    for flags in PASSIVE_SCAN_FLAGS
+)
 # DISCONNECT carries bdaddr (6) + address type (1).
 DISCONNECT_STRUCT = Struct("<6sB")
 DISCONNECT_PACK = DISCONNECT_STRUCT.pack
@@ -249,15 +272,25 @@ def bytes_mac_to_str(mac: bytes) -> str:
 
 
 @lru_cache(maxsize=512)
-def make_bluez_details(address: str, adapter: str) -> dict[str, Any]:
-    """Make the BlueZ details dict for a raw advertisement."""
+def make_bluez_details(
+    address: str, adapter: str, address_type: int = BDADDR_LE_PUBLIC
+) -> dict[str, Any]:
+    """Make the details dict for a raw advert, with BlueZ's props.AddressType."""
     base_path = f"/org/bluez/{adapter}"
+    random = address_type == BDADDR_LE_RANDOM
     return {
         "path": f"{base_path}/dev_{address.replace(':', '_')}",
+        "address_type": BDADDR_LE_RANDOM if random else BDADDR_LE_PUBLIC,
         "props": {
             "Adapter": base_path,
+            "AddressType": "random" if random else "public",
         },
     }
+
+
+def _is_enomem(ex: BaseException) -> bool:
+    """Return whether an exception is an OSError with errno ENOMEM."""
+    return isinstance(ex, OSError) and ex.errno == errno.ENOMEM
 
 
 class BluetoothMGMTProtocol:
@@ -297,7 +330,7 @@ class BluetoothMGMTProtocol:
         _set_future_if_not_done(self.connection_made_future)
         self.transport = cast("asyncio.Transport", transport)
 
-    def _write_to_socket(self, data: bytes) -> None:
+    def _write_to_socket(self, data: bytes, *, quiet_enomem: bool = False) -> None:
         """
         Write data directly to the socket, bypassing asyncio transport.
 
@@ -308,6 +341,9 @@ class BluetoothMGMTProtocol:
 
         Since mgmt sockets are SOCK_RAW, sends are atomic - either the entire
         packet is sent or nothing is sent.
+
+        With ``quiet_enomem`` an ENOMEM error is re-raised without being
+        logged, for callers that handle it themselves.
         """
         try:
             n = self._sock.send(data)
@@ -319,8 +355,9 @@ class BluetoothMGMTProtocol:
                     "Bluetooth mgmt socket returned 0 for %d bytes (kernel bug fix)",
                     len(data),
                 )
-        except Exception:
-            _LOGGER.exception("Failed to write to mgmt socket")
+        except Exception as ex:
+            if not (quiet_enomem and _is_enomem(ex)):
+                _LOGGER.exception("Failed to write to mgmt socket")
             raise
 
     @asynccontextmanager
@@ -433,6 +470,15 @@ class BluetoothMGMTProtocol:
                             future.set_result((status, response_data))
                 self._remove_from_buffer()
                 continue
+            elif event_code == MGMT_EV_DISCOVERING:
+                # Params: address type (1 byte), discovering (1 byte).
+                if (
+                    param_len >= 2
+                    and (scanner := self._scanners.get(controller_idx)) is not None
+                ):
+                    scanner._async_on_discovering(header[7] != 0)
+                self._remove_from_buffer()
+                continue
             elif event_code == MGMT_EV_NEW_LONG_TERM_KEY:
                 self._handle_new_long_term_key(controller_idx, header[6 : self._pos])
                 self._remove_from_buffer()
@@ -453,11 +499,12 @@ class BluetoothMGMTProtocol:
                 self._remove_from_buffer()
                 continue
             address = header[parse_offset : parse_offset + 6]
+            address_type = header[parse_offset + 6]
             rssi = header[parse_offset + 7]
             if rssi > 127:
                 rssi -= 256
 
-            # Skip address_type (+6), flags (+8..+11) and AD_Data_Length
+            # Skip flags (+8..+11) and AD_Data_Length
             # (+12..+13); the advertising data payload starts at +14.
             data = header[parse_offset + 14 : self._pos]
             self._remove_from_buffer()
@@ -472,7 +519,7 @@ class BluetoothMGMTProtocol:
                     address_str,
                     rssi,
                     data,
-                    make_bluez_details(address_str, scanner.adapter),
+                    make_bluez_details(address_str, scanner.adapter, address_type),
                     monotonic_time_coarse(),
                 )
 
@@ -596,6 +643,9 @@ class MGMTBluetoothCtl:
         self._reconnect_task: asyncio.Task[None] | None = None
         self._on_connection_lost_future: asyncio.Future[None] | None = None
         self._shutting_down = False
+        # Per adapter: when an ENOMEM on MGMT_OP_LOAD_CONN_PARAM last logged
+        # a WARNING, and how many have logged at debug since then.
+        self._conn_param_enomem_log: dict[int, tuple[float, int]] = {}
         # Set once setup() confirms NET_ADMIN/NET_RAW; the same privileges that
         # allow the capability probe allow driving discovery over the socket.
         self.can_discover = False
@@ -616,6 +666,8 @@ class MGMTBluetoothCtl:
             _LOGGER.debug("Bluetooth management socket connection lost during shutdown")
         else:
             _LOGGER.debug("Bluetooth management socket connection lost, reconnecting")
+        # A new socket starts with an empty receive queue; warn afresh.
+        self._conn_param_enomem_log.clear()
         _set_future_if_not_done(self._on_connection_lost_future)
         self._on_connection_lost_future = None
 
@@ -841,14 +893,19 @@ class MGMTBluetoothCtl:
         """
         Stop LE discovery on an adapter over the management socket.
 
-        Only MGMT_STATUS_SUCCESS means discovery actually stopped. Unlike start,
-        a BUSY status here means the kernel did NOT stop discovery (e.g. another
-        mgmt client is still discovering), so it is not treated as success.
+        MGMT_STATUS_SUCCESS means discovery stopped, and REJECTED means it was
+        not running (the kernel window had already ended), so both count as
+        stopped. Unlike start, a BUSY status here means the kernel did NOT stop
+        discovery (e.g. another mgmt client is still discovering), so it is not
+        treated as success.
         """
         result = await self._send_command_await(
             MGMT_OP_STOP_DISCOVERY, adapter_idx, DISCOVERY_PACK(SCAN_TYPE_LE)
         )
-        if _command_succeeded(result):
+        if result is not None and result[0] in (
+            MGMT_STATUS_SUCCESS,
+            MGMT_STATUS_REJECTED,
+        ):
             return True
         # Best-effort cleanup on a shared socket, so this stays at debug, but
         # log the no-response case too for parity with the other wrappers.
@@ -861,14 +918,15 @@ class MGMTBluetoothCtl:
 
     async def add_adv_pattern_monitor(self, adapter_idx: int) -> int | None:
         """
-        Register a match-all advertisement monitor for passive scanning.
+        Register an advertisement monitor for passive scanning.
 
-        A pattern_count of 0 tells the controller to report every
-        advertisement via ADV_MONITOR_DEVICE_FOUND. Returns the assigned
-        monitor handle (for later removal), or None on failure.
+        The monitor matches the PASSIVE_SCAN_FLAGS FLAGS values, like
+        HaScanner's passive scan, and the controller reports matches via
+        ADV_MONITOR_DEVICE_FOUND. Returns the assigned monitor handle (for
+        later removal), or None on failure.
         """
         result = await self._send_command_await(
-            MGMT_OP_ADD_ADV_PATTERNS_MONITOR, adapter_idx, b"\x00"
+            MGMT_OP_ADD_ADV_PATTERNS_MONITOR, adapter_idx, PASSIVE_MONITOR_PATTERNS
         )
         if result is None:
             return None
@@ -1230,27 +1288,82 @@ class MGMTBluetoothCtl:
             timeout,  # timeout
         )
 
-        # Send the command
+        return self._send_load_conn_param(
+            adapter_idx,
+            address,
+            cmd_data,
+            "Loaded conn params for %s: interval=%d-%d, latency=%d, timeout=%d",
+            min_interval,
+            max_interval,
+            latency,
+            timeout,
+        )
+
+    def _send_load_conn_param(
+        self,
+        adapter_idx: int,
+        address: str,
+        cmd_data: bytes,
+        loaded_msg: str,
+        *loaded_args: int,
+    ) -> bool:
+        """
+        Send MGMT_OP_LOAD_CONN_PARAM; return False only when sending failed.
+
+        ``loaded_msg`` is logged at debug with the address and ``loaded_args``
+        once the command is sent.
+
+        ENOMEM is reported as sent, on a best-effort basis. Its usual cause is
+        our mgmt receive queue being full: the kernel stores the parameters and
+        then cannot queue the command-complete reply, so send() fails even
+        though the parameters are most likely applied. The same error is also
+        returned when the kernel cannot queue a rejection (an invalid index or
+        invalid parameters) or cannot allocate the command, so ENOMEM logs a
+        warning at most once per adapter per ``CONN_PARAM_ENOMEM_WARN_INTERVAL``
+        and at debug in between.
+        """
+        if TYPE_CHECKING:
+            assert self.protocol is not None
         try:
             header = COMMAND_HEADER_PACK(
-                MGMT_OP_LOAD_CONN_PARAM,  # opcode
-                adapter_idx,  # controller index
-                len(cmd_data),  # parameter length
+                MGMT_OP_LOAD_CONN_PARAM, adapter_idx, len(cmd_data)
             )
-            self.protocol._write_to_socket(header + cmd_data)
-            _LOGGER.debug(
-                "Loaded conn params for %s: interval=%d-%d, latency=%d, timeout=%d",
-                address,
-                min_interval,
-                max_interval,
-                latency,
-                timeout,
-            )
-        except Exception:
-            _LOGGER.exception("Failed to load conn params")
-            return False
-        else:
+            self.protocol._write_to_socket(header + cmd_data, quiet_enomem=True)
+        except Exception as ex:
+            if not _is_enomem(ex):
+                _LOGGER.exception("Failed to load conn params")
+                return False
+            self._log_conn_param_enomem(adapter_idx, address)
             return True
+        _LOGGER.debug(loaded_msg, address, *loaded_args)
+        return True
+
+    def _log_conn_param_enomem(self, adapter_idx: int, address: str) -> None:
+        """Log an ENOMEM from load conn params, rate limited per adapter."""
+        now = monotonic_time_coarse()
+        last_warned, suppressed = self._conn_param_enomem_log.get(
+            adapter_idx, (None, 0)
+        )
+        if (
+            last_warned is not None
+            and now - last_warned < CONN_PARAM_ENOMEM_WARN_INTERVAL
+        ):
+            self._conn_param_enomem_log[adapter_idx] = (last_warned, suppressed + 1)
+            _LOGGER.debug(
+                "hci%u: Sending conn params for %s returned ENOMEM",
+                adapter_idx,
+                address,
+            )
+            return
+        self._conn_param_enomem_log[adapter_idx] = (now, 0)
+        _LOGGER.warning(
+            "hci%u: Sending conn params for %s returned ENOMEM (%d more since the"
+            " last warning): most likely the mgmt receive queue was full and the"
+            " parameters were applied, but the command may have been rejected",
+            adapter_idx,
+            address,
+            suppressed,
+        )
 
     def load_conn_params_explicit(
         self,
@@ -1299,25 +1412,14 @@ class MGMTBluetoothCtl:
             timeout,
         )
 
-        # Send the command
-        try:
-            header = COMMAND_HEADER_PACK(
-                MGMT_OP_LOAD_CONN_PARAM,  # opcode
-                adapter_idx,  # controller index
-                len(cmd_data),  # parameter length
-            )
-            self.protocol._write_to_socket(header + cmd_data)
-            _LOGGER.debug(
-                "Loaded explicit conn params for %s:"
-                " interval=%d-%d, latency=%d, timeout=%d",
-                address,
-                min_interval,
-                max_interval,
-                latency,
-                timeout,
-            )
-        except Exception:
-            _LOGGER.exception("Failed to load conn params")
-            return False
-        else:
-            return True
+        return self._send_load_conn_param(
+            adapter_idx,
+            address,
+            cmd_data,
+            "Loaded explicit conn params for %s:"
+            " interval=%d-%d, latency=%d, timeout=%d",
+            min_interval,
+            max_interval,
+            latency,
+            timeout,
+        )

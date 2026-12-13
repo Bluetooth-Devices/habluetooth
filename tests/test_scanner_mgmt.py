@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 from typing import TYPE_CHECKING
 from unittest.mock import patch
 
@@ -589,3 +590,166 @@ async def test_slot_limit_zero_when_adapter_unregistered() -> None:
     scanner = _scanner()
     assert scanner._slot_limit() == 0
     assert scanner._can_connect() is True
+
+
+# -- discovery windows ---------------------------------------------------
+def _scanning(scanner: HaScannerMgmt) -> bool:
+    """Read scanning without mypy narrowing it across awaits."""
+    return scanner.scanning
+
+
+async def _drain_background(scanner: HaScannerMgmt) -> None:
+    for task in list(scanner._background_tasks):
+        await task
+
+
+async def test_discovery_restarts_when_the_kernel_window_ends(
+    use_mgmt: FakeMgmt,
+) -> None:
+    """Active discovery starts the next window when the kernel ends one."""
+    scanner = _scanner(BluetoothScanningMode.ACTIVE)
+    scanner.async_setup()
+    await scanner.async_start()
+    scanner._async_on_discovering(True)
+    await _drain_background(scanner)
+    assert use_mgmt.started == [_ADAPTER_IDX]
+    for _ in range(3):
+        scanner._async_on_discovering(False)
+        # Not scanning between the window end and the restart.
+        assert _scanning(scanner) is False
+        await _drain_background(scanner)
+    assert use_mgmt.started == [_ADAPTER_IDX] * 4
+    assert scanner.scanning is True
+    await scanner.async_stop()
+
+
+@pytest.mark.parametrize("mgmt_gone", [False, True])
+async def test_discovery_restart_failure_clears_scanning(
+    use_mgmt: FakeMgmt, mgmt_gone: bool
+) -> None:
+    """A failed restart, or a missing mgmt controller, leaves it not scanning."""
+    scanner = _scanner(BluetoothScanningMode.ACTIVE)
+    scanner.async_setup()
+    await scanner.async_start()
+    use_mgmt.start_ok = False
+    scanner._async_on_discovering(False)
+    with patch.object(
+        get_manager(),
+        "get_bluez_mgmt_ctl",
+        return_value=None if mgmt_gone else use_mgmt,
+    ):
+        await _drain_background(scanner)
+    assert _scanning(scanner) is False
+    scanner._unsetup()
+
+
+async def test_discovery_event_ignored_in_passive_mode(use_mgmt: FakeMgmt) -> None:
+    """A passive monitor does not use discovery windows."""
+    scanner = _scanner(BluetoothScanningMode.PASSIVE)
+    scanner.async_setup()
+    await scanner.async_start()
+    scanner._async_on_discovering(False)
+    assert not scanner._background_tasks
+    assert scanner.scanning is True
+    await scanner.async_stop()
+
+
+async def test_window_end_during_a_start_opens_the_next_window(
+    use_mgmt: FakeMgmt,
+) -> None:
+    """A window that ends before a BUSY start returns is not lost."""
+    scanner = _scanner(BluetoothScanningMode.ACTIVE)
+    scanner.async_setup()
+    start_discovery = use_mgmt.start_discovery
+
+    async def _window_ends_before_reply(idx: int) -> bool:
+        if not use_mgmt.started:
+            scanner._async_on_discovering(False)
+        return await start_discovery(idx)
+
+    with patch.object(use_mgmt, "start_discovery", _window_ends_before_reply):
+        await scanner.async_start()
+        # Discovery is off until the queued resume starts the next window.
+        assert _scanning(scanner) is False
+        await _drain_background(scanner)
+    assert use_mgmt.started == [_ADAPTER_IDX, _ADAPTER_IDX]
+    assert _scanning(scanner) is True
+    await scanner.async_stop()
+
+
+async def test_window_end_during_a_stop_resumes_nothing(use_mgmt: FakeMgmt) -> None:
+    """The window end our own stop causes does not start discovery again."""
+    scanner = _scanner(BluetoothScanningMode.ACTIVE)
+    scanner.async_setup()
+    await scanner.async_start()
+    stop_discovery = use_mgmt.stop_discovery
+
+    async def _window_ends_on_stop(idx: int) -> bool:
+        scanner._async_on_discovering(False)
+        return await stop_discovery(idx)
+
+    with patch.object(use_mgmt, "stop_discovery", _window_ends_on_stop):
+        await scanner.async_stop()
+    await _drain_background(scanner)
+    assert use_mgmt.started == [_ADAPTER_IDX]
+
+
+async def test_window_restart_keeps_scanning_paused_while_connecting(
+    use_mgmt: FakeMgmt,
+) -> None:
+    """A restart during a connection leaves scanning paused until it ends."""
+    scanner = _scanner(BluetoothScanningMode.ACTIVE)
+    scanner.async_setup()
+    await scanner.async_start()
+    with scanner.connecting():
+        scanner._async_on_discovering(False)
+        await _drain_background(scanner)
+        assert use_mgmt.started == [_ADAPTER_IDX, _ADAPTER_IDX]
+        assert _scanning(scanner) is False
+    assert _scanning(scanner) is True
+    await scanner.async_stop()
+
+
+async def test_window_end_during_a_resume_waits_for_the_next_one(
+    use_mgmt: FakeMgmt,
+) -> None:
+    """A window that ends while a resume starts keeps scanning off until the next."""
+    scanner = _scanner(BluetoothScanningMode.ACTIVE)
+    scanner.async_setup()
+    await scanner.async_start()
+    start_discovery = use_mgmt.start_discovery
+    scanning_at_start: list[bool] = []
+
+    async def _window_ends_before_reply(idx: int) -> bool:
+        scanning_at_start.append(scanner.scanning)
+        if len(use_mgmt.started) == 1:
+            scanner._async_on_discovering(False)
+        return await start_discovery(idx)
+
+    scanner._async_on_discovering(False)
+    with patch.object(use_mgmt, "start_discovery", _window_ends_before_reply):
+        await _drain_background(scanner)
+        await _drain_background(scanner)
+    # The second resume starts with scanning still off from the first one.
+    assert scanning_at_start == [False, False]
+    assert use_mgmt.started == [_ADAPTER_IDX] * 3
+    assert _scanning(scanner) is True
+    await scanner.async_stop()
+
+
+async def test_resume_cancelled_by_teardown_does_not_pause_the_next_start(
+    use_mgmt: FakeMgmt,
+) -> None:
+    """A queued resume cancelled by teardown leaves no pending count behind."""
+    scanner = _scanner(BluetoothScanningMode.ACTIVE)
+    scanner.async_setup()
+    await scanner.async_start()
+    scanner._async_on_discovering(False)
+    scanner._unsetup()
+    for task in list(scanner._background_tasks):
+        with contextlib.suppress(asyncio.CancelledError):
+            await task
+    scanner.async_setup()
+    await scanner.async_start()
+    assert _scanning(scanner) is True
+    await scanner.async_stop()

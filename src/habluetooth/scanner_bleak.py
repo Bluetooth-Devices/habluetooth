@@ -25,6 +25,7 @@ from bluetooth_data_tools import monotonic_time_coarse
 from .base_scanner import BaseHaScanner
 from .const import (
     CALLBACK_TYPE,
+    PASSIVE_SCAN_FLAGS,
     SCANNER_WATCHDOG_INTERVAL,
     SCANNER_WATCHDOG_TIMEOUT,
     SOURCE_LOCAL,
@@ -52,10 +53,6 @@ if IS_LINUX:
     from dbus_fast import InvalidMessageError
     from dbus_fast.service import method
 
-    # Passive scanning only reports devices matching an or_pattern; a
-    # monitor holds at most 16 (BlueZ releases larger ones). FLAGS values
-    # seen in the wild: #31 (0x02) and #615.
-    PASSIVE_SCAN_FLAGS = (0x02, 0x04, 0x05, 0x06, 0x18, 0x1A)
     PASSIVE_SCANNER_ARGS = BlueZScannerArgs(
         or_patterns=[
             OrPattern(0, AdvertisementDataType.FLAGS, bytes([flags]))
