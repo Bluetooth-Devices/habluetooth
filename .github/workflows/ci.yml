@@ -64,6 +64,19 @@ jobs:
         extension:
           - "skip_cython"
           - "use_cython"
+        # macOS and Windows runners often take too long to start, which
+        # cancels the job and skips the release; test them on 3.14 only.
+        exclude:
+          - { os: macOS-latest, python-version: "3.11" }
+          - { os: macOS-latest, python-version: "3.12" }
+          - { os: macOS-latest, python-version: "3.13" }
+          - { os: macOS-latest, python-version: "3.14t" }
+          - { os: macOS-latest, python-version: "3.15" }
+          - { os: windows-latest, python-version: "3.11" }
+          - { os: windows-latest, python-version: "3.12" }
+          - { os: windows-latest, python-version: "3.13" }
+          - { os: windows-latest, python-version: "3.14t" }
+          - { os: windows-latest, python-version: "3.15" }
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v4
