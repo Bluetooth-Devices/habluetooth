@@ -126,14 +126,19 @@ class HaMgmtClient(BaseBleakClient):
     def __init__(
         self,
         address_or_ble_device: BLEDevice | str,
-        *args: Any,
+        *,
         client_data: MgmtClientData,
+        disconnected_callback: Callable[[], None] | None = None,
+        timeout: float = DEFAULT_TIMEOUT,
         **kwargs: Any,
     ) -> None:
         """Bind the client to its peer address and adapter wiring."""
-        kwargs.setdefault("timeout", DEFAULT_TIMEOUT)
-        kwargs.setdefault("disconnected_callback", None)
-        super().__init__(address_or_ble_device, *args, **kwargs)
+        super().__init__(
+            address_or_ble_device,
+            disconnected_callback=disconnected_callback,
+            timeout=timeout,
+            **kwargs,
+        )
         self._adapter_address = client_data.adapter_address
         self._scanner = client_data.scanner
         self._register_connection = client_data.register_connection

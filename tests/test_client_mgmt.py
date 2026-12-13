@@ -28,7 +28,7 @@ from habluetooth.channels.l2cap import (
     BT_SECURITY_LOW,
     BT_SECURITY_MEDIUM,
 )
-from habluetooth.client_mgmt import HaMgmtClient, MgmtClientData
+from habluetooth.client_mgmt import DEFAULT_TIMEOUT, HaMgmtClient, MgmtClientData
 from habluetooth.const import BDADDR_LE_RANDOM
 
 if TYPE_CHECKING:
@@ -1019,3 +1019,18 @@ async def test_address_type_falls_back_to_public_when_missing() -> None:
         timeout=5.0,
     )
     assert client._address_type == 0x01  # BDADDR_LE_PUBLIC
+
+
+def test_init_defaults_bleak_required_keywords() -> None:
+    """
+    Without bleak's keywords the client gets no callback and the default timeout.
+
+    bleak 3.1 makes ``disconnected_callback`` and ``timeout`` required
+    keyword-only arguments of ``BaseBleakClient``.
+    """
+    client = HaMgmtClient(
+        _ble_device(),
+        client_data=MgmtClientData(adapter_address=_ADAPTER, scanner=FakeScanner()),
+    )
+    assert client._disconnected_callback is None
+    assert client._timeout == DEFAULT_TIMEOUT
