@@ -458,8 +458,8 @@ class HaScanner(BaseHaScanner):
             self._raise_for_file_not_found_error(ex)
         except TimeoutError as ex:
             await self._async_stop_scanner()
-            if attempt == 2:
-                await self._async_reset_adapter(False)
+            if attempt == 2 and await self._async_reset_adapter(False):
+                self._raise_for_adapter_moved(ex)
             if attempt < START_ATTEMPTS:
                 self._log_start_timeout(attempt)
                 return False
@@ -476,7 +476,8 @@ class HaScanner(BaseHaScanner):
                 # If discovery is stuck on, try to force stop it
                 await self._async_force_stop_discovery()
             if attempt == 2 and _error_indicates_reset_needed(error_str):
-                await self._async_reset_adapter(False)
+                if await self._async_reset_adapter(False):
+                    self._raise_for_adapter_moved(ex)
             elif (
                 attempt != START_ATTEMPTS
                 and _error_indicates_wait_for_adapter_to_init(error_str)
@@ -568,6 +569,13 @@ class HaScanner(BaseHaScanner):
             exc_info=ex,
         )
         msg = f"{self.name}: Starting bluetooth scanner aborted"
+        raise ScannerStartError(msg) from ex
+
+    def _raise_for_adapter_moved(self, ex: BaseException) -> None:
+        msg = (
+            f"{self.name}: Bluetooth adapter has moved to a new name; "
+            "not retrying the old name"
+        )
         raise ScannerStartError(msg) from ex
 
     def _raise_for_file_not_found_error(self, ex: FileNotFoundError) -> None:
@@ -669,8 +677,10 @@ class HaScanner(BaseHaScanner):
             if (
                 self._start_time == self._last_detection
                 or self.time_since_last_detection() > SCANNER_WATCHDOG_MULTIPLE
-            ):
-                await self._async_reset_adapter(True)
+            ) and await self._async_reset_adapter(True):
+                # The old name is gone or belongs to another adapter now;
+                # the manager replaces this scanner.
+                return
             try:
                 await self._async_start()
             except ScannerStartError:
@@ -679,8 +689,8 @@ class HaScanner(BaseHaScanner):
                     self.name,
                 )
 
-    async def _async_reset_adapter(self, gone_silent: bool) -> None:
-        """Reset the adapter."""
+    async def _async_reset_adapter(self, gone_silent: bool) -> bool:
+        """Reset the adapter and return whether it moved to a new name."""
         # There is currently nothing the user can do to fix this
         # so we log at debug level. If we later come up with a repair
         # strategy, we will change this to raise a repair issue as well.
@@ -692,6 +702,8 @@ class HaScanner(BaseHaScanner):
         if (new_adapter := result.hci_name) and new_adapter != self.adapter:
             _LOGGER.info("%s: adapter has moved to %s", self.name, new_adapter)
             self._manager.async_adapter_moved(self, new_adapter)
+            return True
+        return False
 
     async def async_stop(self) -> None:
         """Stop bluetooth scanner."""

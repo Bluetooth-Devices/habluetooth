@@ -956,7 +956,11 @@ async def test_passive_fallback_uses_own_adapter_capability(
             "habluetooth.scanner_bleak.OriginalBleakScanner",
             return_value=_AlwaysFailingScanner(),
         ),
-        patch("habluetooth.util.recover_adapter_with_result", return_value=_RECOVERED),
+        patch(
+            "habluetooth.util.recover_adapter_with_result",
+            # Each adapter recovers under its own name.
+            side_effect=lambda hci, *_: AdapterRecoveryResult(True, f"hci{hci}"),
+        ),
     ):
         incapable = HaScanner(BluetoothScanningMode.ACTIVE, "hci0", "AA:BB:CC:DD:EE:FF")
         incapable.async_setup()
@@ -2458,7 +2462,10 @@ async def test_async_request_active_window_passive_fallback_on_linux() -> None:
     with (
         patch("habluetooth.scanner_bleak.IS_LINUX", True),
         patch_bleak_scanner_factory(_PassiveFallbackScanner),
-        patch("habluetooth.scanner_bleak.async_reset_adapter", AsyncMock()),
+        patch(
+            "habluetooth.scanner_bleak.async_reset_adapter",
+            AsyncMock(return_value=_RECOVERED),
+        ),
         patch("habluetooth.scanner_bleak.ADAPTER_INIT_TIME", 0),
     ):
         scanner = HaScanner(BluetoothScanningMode.AUTO, "hci0", "AA:BB:CC:DD:EE:FF")
@@ -2484,7 +2491,10 @@ async def test_restart_during_active_window_can_flip_back_to_passive() -> None:
 
     with (
         patch("habluetooth.scanner_bleak.OriginalBleakScanner", side_effect=_factory),
-        patch("habluetooth.scanner_bleak.async_reset_adapter", AsyncMock()),
+        patch(
+            "habluetooth.scanner_bleak.async_reset_adapter",
+            AsyncMock(return_value=_RECOVERED),
+        ),
     ):
         scanner_ = HaScanner(BluetoothScanningMode.AUTO, "hci0", "AA:BB:CC:DD:EE:FF")
         scanner_.async_setup()
@@ -2513,7 +2523,10 @@ async def test_restart_during_active_window_flips_bluez_scanner_to_passive() -> 
             "bleak.backends.bluezdbus.scanner.get_global_bluez_manager",
             AsyncMock(return_value=bluez_manager),
         ),
-        patch("habluetooth.scanner_bleak.async_reset_adapter", AsyncMock()),
+        patch(
+            "habluetooth.scanner_bleak.async_reset_adapter",
+            AsyncMock(return_value=_RECOVERED),
+        ),
     ):
         scanner_ = HaScanner(BluetoothScanningMode.AUTO, "hci0", "AA:BB:CC:DD:EE:FF")
         scanner_.async_setup()
@@ -2750,8 +2763,9 @@ async def test_start_attempt_timeout_resets_then_raises_on_exhaustion(
     reset_calls: list[bool] = []
 
     class _RecordingResetScanner(HaScanner):
-        async def _async_reset_adapter(self, gone_silent: bool) -> None:
+        async def _async_reset_adapter(self, gone_silent: bool) -> bool:
             reset_calls.append(gone_silent)
+            return False
 
     class TimeoutMockBleakScanner(MockBleakScanner):
         async def start(self) -> None:
@@ -2794,8 +2808,8 @@ async def test_async_restart_scanner_logs_when_start_raises(
         async def _async_stop_scanner(self) -> None:
             pass
 
-        async def _async_reset_adapter(self, gone_silent: bool) -> None:
-            pass
+        async def _async_reset_adapter(self, gone_silent: bool) -> bool:
+            return False
 
     ha_scanner = _RaisingRestartScanner(
         BluetoothScanningMode.PASSIVE, "hci0", "AA:BB:CC:DD:EE:FF"
@@ -2859,8 +2873,8 @@ async def test_async_request_active_window_restart_path_scanner_start_error() ->
                 raise BleakError(msg)
 
     class _NoResetScanner(HaScanner):
-        async def _async_reset_adapter(self, gone_silent: bool) -> None:
-            pass
+        async def _async_reset_adapter(self, gone_silent: bool) -> bool:
+            return False
 
     with patch_bleak_scanner_factory(AlwaysFailAfterFirstMockBleakScanner):
         ha_scanner = _NoResetScanner(
@@ -3261,11 +3275,98 @@ async def test_reset_reports_adapter_moved(
                 AsyncMock(return_value=result),
             ),
         ):
-            await scanner._async_reset_adapter(False)
+            moved = await scanner._async_reset_adapter(False)
     finally:
         set_manager(original_manager)
 
+    assert moved is (moved_to is not None)
     if moved_to is None:
         mock_adapter_moved.assert_not_called()
     else:
         mock_adapter_moved.assert_called_once_with(scanner, moved_to)
+
+
+@pytest.mark.asyncio
+@pytest.mark.skipif(IS_WINDOWS)
+@pytest.mark.parametrize(
+    "error",
+    [TimeoutError(), BleakError(NEED_RESET_ERRORS[0])],
+    ids=["timeout", "reset_needed"],
+)
+async def test_start_stops_retrying_when_adapter_moved(error: Exception) -> None:
+    """Test start gives up on the old name once a reset finds the adapter moved."""
+    called_start = 0
+
+    class _FailingScanner(MockBleakScanner):
+        async def start(self, *args: object, **kwargs: object) -> None:
+            nonlocal called_start
+            called_start += 1
+            raise error
+
+    with (
+        patch(
+            "habluetooth.scanner_bleak.OriginalBleakScanner",
+            return_value=_FailingScanner(),
+        ),
+        patch(
+            "habluetooth.util.recover_adapter_with_result",
+            return_value=AdapterRecoveryResult(True, "hci1"),
+        ) as mock_recover_adapter,
+    ):
+        scanner = HaScanner(BluetoothScanningMode.ACTIVE, "hci0", "AA:BB:CC:DD:EE:FF")
+        scanner.async_setup()
+        with pytest.raises(ScannerStartError, match="moved to a new name"):
+            await scanner.async_start()
+
+    assert len(mock_recover_adapter.mock_calls) == 1
+    # The reset runs after the second attempt; no attempts on the old name follow.
+    assert called_start == 2
+    await scanner.async_stop()
+
+
+@pytest.mark.asyncio
+@pytest.mark.skipif(IS_WINDOWS)
+async def test_watchdog_does_not_restart_when_adapter_moved() -> None:
+    """Test the watchdog leaves the scanner stopped once the adapter has moved."""
+    called_start = 0
+
+    class _CountingScanner(MockBleakScanner):
+        async def start(self, *args: object, **kwargs: object) -> None:
+            nonlocal called_start
+            called_start += 1
+
+        @property
+        def discovered_devices(self) -> list[Any]:
+            return []
+
+    start_time_monotonic = time.monotonic()
+    with (
+        patch_bluetooth_time(start_time_monotonic),
+        patch(
+            "habluetooth.scanner_bleak.OriginalBleakScanner",
+            return_value=_CountingScanner(),
+        ),
+    ):
+        scanner = HaScanner(BluetoothScanningMode.ACTIVE, "hci0", "AA:BB:CC:DD:EE:FF")
+        scanner.async_setup()
+        await scanner.async_start()
+        assert called_start == 1
+
+        # No detections past the watchdog timeout, so the watchdog resets the adapter.
+        with (
+            patch_bluetooth_time(
+                start_time_monotonic
+                + SCANNER_WATCHDOG_TIMEOUT
+                + SCANNER_WATCHDOG_INTERVAL.total_seconds(),
+            ),
+            patch(
+                "habluetooth.util.recover_adapter_with_result",
+                return_value=AdapterRecoveryResult(True, "hci1"),
+            ) as mock_recover_adapter,
+        ):
+            async_fire_time_changed(utcnow() + SCANNER_WATCHDOG_INTERVAL)
+            await asyncio.sleep(0)
+
+        assert len(mock_recover_adapter.mock_calls) == 1
+        assert called_start == 1
+        await scanner.async_stop()
