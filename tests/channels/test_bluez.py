@@ -2849,6 +2849,17 @@ async def test_failed_teardown_still_fails_commands_and_reports_loss(
     assert protocol.close() is False
 
 
+@pytest.mark.parametrize("use_c_reader", [False, True])
+def test_stale_reader_does_not_read_after_close(use_c_reader: bool) -> None:
+    """Test a reader still registered after close never touches the socket."""
+    protocol, sock, _ = _started_protocol([_load_conn_param_complete(0)])
+    protocol.close()
+    reader = protocol._read_ready_c if use_c_reader else protocol._read_ready_py
+    reader()
+    assert sock.recv_calls == 0
+    assert len(sock.messages) == 1
+
+
 @pytest.mark.asyncio
 async def test_send_command_fails_fast_when_socket_drops(
     caplog: pytest.LogCaptureFixture,

@@ -344,6 +344,10 @@ class BluetoothMGMTProtocol:
     # mirrors L2CAPSocket in channels/l2cap.py; keep the two in step.
     def _read_ready_c(self) -> None:  # pragma: no cover - compiled builds only
         """Read the queued messages with the C recv, up to a bound per wake-up."""
+        if not self.connected:
+            # A reader left behind by a failed remove_reader; the fd may
+            # already belong to another socket.
+            return
         fd = self._fd
         # A pointer into _recv_buffer, which is never resized.
         cstr = self._recv_buffer
@@ -359,6 +363,8 @@ class BluetoothMGMTProtocol:
 
     def _read_ready_py(self) -> None:
         """Read the queued messages with socket.recv, up to a bound per wake-up."""
+        if not self.connected:
+            return
         sock = self._sock
         now = monotonic_time_coarse()
         for _ in range(_MAX_READS_PER_WAKEUP):
@@ -425,10 +431,10 @@ class BluetoothMGMTProtocol:
         try:
             self._loop.remove_reader(self._fd)
         except Exception:
-            _LOGGER.debug("Failed to remove the mgmt socket reader", exc_info=True)
+            _LOGGER.warning("Failed to remove the mgmt socket reader", exc_info=True)
         try:
             self._sock.close()
-        except OSError:
+        except Exception:
             _LOGGER.debug("Failed to close the mgmt socket", exc_info=True)
         if self._pending_commands:
             pending = self._pending_commands
