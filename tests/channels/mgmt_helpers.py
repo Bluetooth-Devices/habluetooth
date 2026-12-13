@@ -95,11 +95,15 @@ def make_protocol(
 def feed(protocol: BluetoothMGMTProtocol, *messages: bytes) -> None:
     """Deliver whole mgmt messages through the protocol's socket.recv reader."""
     sock = protocol._sock
+    connected = protocol.connected
     protocol._sock = FrameSocket(messages)  # type: ignore[assignment]
+    # The reader only runs while connected; it stops once a callback closes.
+    protocol.connected = True
     try:
         protocol._read_ready_py()
     finally:
         protocol._sock = sock
+        protocol.connected = connected
 
 
 def start_socket_reader(protocol: BluetoothMGMTProtocol) -> Callable[[], None]:

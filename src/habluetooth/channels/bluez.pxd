@@ -58,6 +58,7 @@ cdef class BluetoothMGMTProtocol:
     cdef bytearray _recv_buffer
     cdef int _fd
     cdef dict _devices
+    cdef bint _warned_malformed
 
     @cython.locals(cstr="unsigned char *", size="Py_ssize_t", fd="int", now="double")
     cpdef void _read_ready_c(self) except *
@@ -68,6 +69,9 @@ cdef class BluetoothMGMTProtocol:
     cdef bint _handle_message(
         self, const unsigned char *header, Py_ssize_t size, double now
     ) except -1
+
+    @cython.locals(param_len="int")
+    cdef void _log_malformed(self, const unsigned char *header, Py_ssize_t size) except *
 
     @cython.locals(
         event_code="unsigned short",

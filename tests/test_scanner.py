@@ -1108,8 +1108,10 @@ async def test_scanner_with_bluez_mgmt_side_channel(mock_btmgmt_socket: Mock) ->
         manager = TestBluetoothManager(adapters, slot_manager)
         set_manager(manager)
 
-        # Set up the manager first
-        await manager.async_setup()
+        # Set up the manager first; the mock socket has no real fd, so keep
+        # the reader of the manager's own mgmt socket off the real loop.
+        with patch.object(asyncio.get_running_loop(), "add_reader"):
+            await manager.async_setup()
 
         # Create and setup the mgmt controller with the manager's side channel scanners
         mgmt_ctl = MGMTBluetoothCtl(
@@ -1283,16 +1285,19 @@ async def test_bluez_mgmt_protocol_data_flow(mock_btmgmt_socket: Mock) -> None:
         manager = TestBluetoothManager(adapters, slot_manager)
         set_manager(manager)
 
-        # Set up manager first
-        await manager.async_setup()
+        # The mock socket has no real fd, so keep its readers off the real loop.
+        with (
+            patch.object(asyncio.get_running_loop(), "add_reader"),
+            patch("habluetooth.manager.IS_LINUX", True),
+        ):
+            # Set up manager first; its own mgmt socket comes up as on Linux
+            await manager.async_setup()
+            assert manager.has_advertising_side_channel is True
 
-        # Create mgmt controller with the manager's side channel scanners dictionary
-        mgmt_ctl = MGMTBluetoothCtl(
-            timeout=5.0, scanners=manager._side_channel_scanners
-        )
-
-        # The mock socket has no real fd, so keep its reader off the real loop.
-        with patch.object(asyncio.get_running_loop(), "add_reader"):
+            # Create mgmt controller with the manager's side channel scanners
+            mgmt_ctl = MGMTBluetoothCtl(
+                timeout=5.0, scanners=manager._side_channel_scanners
+            )
             await mgmt_ctl.setup()
         captured_protocol = mgmt_ctl.protocol
 

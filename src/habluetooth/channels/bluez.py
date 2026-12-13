@@ -327,6 +327,9 @@ class BluetoothMGMTProtocol:
         self._fd = -1
         # (controller_idx << 48 | address) -> (address, BlueZ details, adapter)
         self._devices: dict[int, tuple[str, dict[str, Any], str]] = {}
+        # The first malformed message is logged at warning so a framing
+        # mismatch, which would drop every event, shows up in normal logs.
+        self._warned_malformed = False
 
     def start_reading(self, loop: asyncio.AbstractEventLoop) -> None:
         """Register the socket's only reader with the event loop."""
@@ -377,9 +380,7 @@ class BluetoothMGMTProtocol:
         # Each recv returns exactly one whole message; anything else is not a
         # frame we can parse.
         if size < HEADER_SIZE or size != HEADER_SIZE + (header[4] | (header[5] << 8)):
-            _LOGGER.debug(
-                "Ignoring malformed Bluetooth management message (%d bytes)", size
-            )
+            self._log_malformed(header, size)
             return True
         try:
             self._process_frame(header, now)
@@ -387,15 +388,33 @@ class BluetoothMGMTProtocol:
             _LOGGER.exception("Failed to process Bluetooth management event")
             self._fail(exc)
             return False
-        return True
+        # A callback may have closed the protocol; stop before reading again.
+        return self.connected
+
+    def _log_malformed(self, header: _bytes, size: _int) -> None:
+        """Log a message that is not one whole frame; warn only the first time."""
+        param_len = header[4] | (header[5] << 8) if size >= HEADER_SIZE else -1
+        _LOGGER.log(
+            logging.DEBUG if self._warned_malformed else logging.WARNING,
+            "Ignoring malformed Bluetooth management message: %d bytes, "
+            "header parameter length %d",
+            size,
+            param_len,
+        )
+        self._warned_malformed = True
 
     def _fail(self, exc: Exception | None) -> None:
         """Close the socket and report the loss once."""
-        if self.close():
+        if self.close(exc):
             self.connection_lost(exc)
 
-    def close(self) -> bool:
-        """Stop reading and close the socket; return False if already closed."""
+    def close(self, exc: Exception | None = None) -> bool:
+        """
+        Stop reading and close the socket; return False if already closed.
+
+        Commands still waiting for a reply fail now with ConnectionError (an
+        OSError, which their callers already handle) instead of timing out.
+        """
         if not self.connected:
             return False
         self.connected = False
@@ -403,6 +422,14 @@ class BluetoothMGMTProtocol:
             assert self._loop is not None
         self._loop.remove_reader(self._fd)
         self._sock.close()
+        if self._pending_commands:
+            pending = self._pending_commands
+            self._pending_commands = {}
+            for future in pending.values():
+                if not future.done():
+                    error = ConnectionError("Bluetooth management socket closed")
+                    error.__cause__ = exc
+                    future.set_exception(error)
         return True
 
     def _write_to_socket(self, data: bytes) -> None:

@@ -2707,3 +2707,175 @@ async def test_user_reply_rejects_out_of_range_passkey() -> None:
         is False
     )
     mock_protocol._write_to_socket.assert_not_called()
+
+
+def test_malformed_message_warns_once(caplog: pytest.LogCaptureFixture) -> None:
+    """Test the first malformed message is a warning and later ones are debug."""
+    caplog.set_level(logging.DEBUG)
+    valid = _load_conn_param_complete(0)
+    protocol, _, _ = _started_protocol(
+        [b"\x01\x00\x00", valid[:-1], valid + b"\x00", valid]
+    )
+
+    protocol._read_ready_py()
+
+    malformed = [
+        record
+        for record in caplog.records
+        if "Ignoring malformed Bluetooth management message" in record.getMessage()
+    ]
+    assert [record.levelno for record in malformed] == [
+        logging.WARNING,
+        logging.DEBUG,
+        logging.DEBUG,
+    ]
+    assert malformed[0].getMessage().endswith("3 bytes, header parameter length -1")
+    assert (
+        malformed[1]
+        .getMessage()
+        .endswith(f"{len(valid) - 1} bytes, header parameter length {len(valid) - 6}")
+    )
+    assert _loaded_count(caplog) == 1
+    protocol.close()
+
+
+def test_read_ready_stops_when_callback_closes(mock_scanner: MockHaScanner) -> None:
+    """Test the socket.recv reader stops once a callback closes the protocol."""
+    on_connection_lost = Mock()
+    protocol, sock, mock_loop = _started_protocol(
+        [device_found_frame()] * 3, on_connection_lost, {0: mock_scanner}
+    )
+    mock_scanner._async_on_raw_advertisement.side_effect = lambda *_args: (
+        protocol.close()
+    )
+
+    protocol._read_ready_py()
+
+    mock_scanner._async_on_raw_advertisement.assert_called_once()
+    assert sock.recv_calls == 1
+    assert protocol.connected is False
+    mock_loop.remove_reader.assert_called_once_with(7)
+    on_connection_lost.assert_not_called()
+
+
+@_needs_unix_dgram
+def test_socket_reader_stops_when_callback_closes(
+    dgram_pair: DgramPair, mock_scanner: MockHaScanner
+) -> None:
+    """Test the registered reader never reads the fd again after a close."""
+    on_connection_lost = Mock()
+    protocol, ours, peer, reader = _socket_protocol(
+        dgram_pair, on_connection_lost, {0: mock_scanner}
+    )
+    for _ in range(3):
+        peer.send(device_found_frame())
+    mock_scanner._async_on_raw_advertisement.side_effect = lambda *_args: (
+        protocol.close()
+    )
+
+    reader()
+
+    mock_scanner._async_on_raw_advertisement.assert_called_once()
+    assert protocol.connected is False
+    assert ours.fileno() == -1
+    on_connection_lost.assert_not_called()
+
+
+class _SendFrameSocket(FrameSocket):
+    """A FrameSocket that also accepts commands."""
+
+    def __init__(self) -> None:
+        """Start with nothing queued and nothing sent."""
+        super().__init__()
+        self.sent: list[bytes] = []
+
+    def send(self, data: bytes) -> int:
+        """Record a command."""
+        self.sent.append(data)
+        return len(data)
+
+
+def _ctl_with_started_protocol() -> tuple[
+    MGMTBluetoothCtl, BluetoothMGMTProtocol, _SendFrameSocket
+]:
+    """Return a controller whose protocol is reading a command-accepting socket."""
+    sock = _SendFrameSocket()
+    protocol = make_protocol(sock=sock)
+    protocol.start_reading(Mock())
+    ctl = MGMTBluetoothCtl(timeout=30.0, scanners={})
+    ctl.protocol = protocol
+    return ctl, protocol, sock
+
+
+@pytest.mark.asyncio
+async def test_close_fails_pending_commands() -> None:
+    """Test a dropped socket fails waiting commands at once with the cause."""
+    protocol, _, _ = _started_protocol([])
+    cause = OSError(errno.ENETDOWN, "Network is down")
+
+    async with (
+        protocol.command_response(MGMT_OP_START_DISCOVERY, 0) as discovery,
+        protocol.command_response(MGMT_OP_STOP_DISCOVERY, 1) as stop,
+    ):
+        stop.set_result((0, b""))
+        protocol._fail(cause)
+        with pytest.raises(ConnectionError) as exc_info:
+            await discovery
+        assert exc_info.value.__cause__ is cause
+        assert isinstance(exc_info.value, OSError)
+        assert await stop == (0, b"")
+
+
+@pytest.mark.asyncio
+async def test_send_command_fails_fast_when_socket_drops(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """Test a command waiting on a socket that hits EOF returns None at once."""
+    caplog.set_level(logging.DEBUG)
+    ctl, protocol, sock = _ctl_with_started_protocol()
+
+    task = asyncio.create_task(
+        ctl._send_command_await(MGMT_OP_START_DISCOVERY, 0, b"\x06")
+    )
+    await asyncio.sleep(0)
+    assert len(sock.sent) == 1
+    protocol._fail(None)
+
+    async with asyncio.timeout(1):
+        assert await task is None
+    assert "mgmt command 0x23 failed: Bluetooth management socket closed" in (
+        caplog.text
+    )
+
+
+@pytest.mark.asyncio
+async def test_capability_check_fails_fast_when_socket_drops() -> None:
+    """Test the capability check reports a dropped socket instead of a timeout."""
+    ctl, protocol, sock = _ctl_with_started_protocol()
+
+    task = asyncio.create_task(ctl._check_capabilities())
+    await asyncio.sleep(0)
+    assert len(sock.sent) == 1
+    protocol._fail(OSError(errno.ENETDOWN, "Network is down"))
+
+    async with asyncio.timeout(1):
+        with pytest.raises(
+            OSError,
+            match="capability check failed: Bluetooth management socket closed",
+        ):
+            await task
+
+
+@pytest.mark.asyncio
+async def test_ctl_close_fails_pending_commands() -> None:
+    """Test shutting down the controller fails a waiting command at once."""
+    ctl, _, _ = _ctl_with_started_protocol()
+
+    task = asyncio.create_task(
+        ctl._send_command_await(MGMT_OP_START_DISCOVERY, 0, b"\x06")
+    )
+    await asyncio.sleep(0)
+    ctl.close()
+
+    async with asyncio.timeout(1):
+        assert await task is None
