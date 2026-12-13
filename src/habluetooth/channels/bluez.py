@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import errno
 import logging
 from asyncio import timeout as asyncio_timeout
 from contextlib import asynccontextmanager
@@ -37,6 +38,10 @@ if TYPE_CHECKING:
     from ..base_scanner import BaseHaScanner
 
 _LOGGER = logging.getLogger(__name__)
+
+# Seconds between ENOMEM warnings for load conn params on one adapter.
+CONN_PARAM_ENOMEM_WARN_INTERVAL = 3600.0
+
 _int = int
 _bytes = bytes
 # Everything is little endian
@@ -283,6 +288,11 @@ def make_bluez_details(
     }
 
 
+def _is_enomem(ex: BaseException) -> bool:
+    """Return whether an exception is an OSError with errno ENOMEM."""
+    return isinstance(ex, OSError) and ex.errno == errno.ENOMEM
+
+
 class BluetoothMGMTProtocol:
     """Bluetooth MGMT protocol."""
 
@@ -320,7 +330,7 @@ class BluetoothMGMTProtocol:
         _set_future_if_not_done(self.connection_made_future)
         self.transport = cast("asyncio.Transport", transport)
 
-    def _write_to_socket(self, data: bytes) -> None:
+    def _write_to_socket(self, data: bytes, *, quiet_enomem: bool = False) -> None:
         """
         Write data directly to the socket, bypassing asyncio transport.
 
@@ -331,6 +341,9 @@ class BluetoothMGMTProtocol:
 
         Since mgmt sockets are SOCK_RAW, sends are atomic - either the entire
         packet is sent or nothing is sent.
+
+        With ``quiet_enomem`` an ENOMEM error is re-raised without being
+        logged, for callers that handle it themselves.
         """
         try:
             n = self._sock.send(data)
@@ -342,8 +355,9 @@ class BluetoothMGMTProtocol:
                     "Bluetooth mgmt socket returned 0 for %d bytes (kernel bug fix)",
                     len(data),
                 )
-        except Exception:
-            _LOGGER.exception("Failed to write to mgmt socket")
+        except Exception as ex:
+            if not (quiet_enomem and _is_enomem(ex)):
+                _LOGGER.exception("Failed to write to mgmt socket")
             raise
 
     @asynccontextmanager
@@ -629,6 +643,9 @@ class MGMTBluetoothCtl:
         self._reconnect_task: asyncio.Task[None] | None = None
         self._on_connection_lost_future: asyncio.Future[None] | None = None
         self._shutting_down = False
+        # Per adapter: when an ENOMEM on MGMT_OP_LOAD_CONN_PARAM last logged
+        # a WARNING, and how many have logged at debug since then.
+        self._conn_param_enomem_log: dict[int, tuple[float, int]] = {}
         # Set once setup() confirms NET_ADMIN/NET_RAW; the same privileges that
         # allow the capability probe allow driving discovery over the socket.
         self.can_discover = False
@@ -649,6 +666,8 @@ class MGMTBluetoothCtl:
             _LOGGER.debug("Bluetooth management socket connection lost during shutdown")
         else:
             _LOGGER.debug("Bluetooth management socket connection lost, reconnecting")
+        # A new socket starts with an empty receive queue; warn afresh.
+        self._conn_param_enomem_log.clear()
         _set_future_if_not_done(self._on_connection_lost_future)
         self._on_connection_lost_future = None
 
@@ -1269,27 +1288,82 @@ class MGMTBluetoothCtl:
             timeout,  # timeout
         )
 
-        # Send the command
+        return self._send_load_conn_param(
+            adapter_idx,
+            address,
+            cmd_data,
+            "Loaded conn params for %s: interval=%d-%d, latency=%d, timeout=%d",
+            min_interval,
+            max_interval,
+            latency,
+            timeout,
+        )
+
+    def _send_load_conn_param(
+        self,
+        adapter_idx: int,
+        address: str,
+        cmd_data: bytes,
+        loaded_msg: str,
+        *loaded_args: int,
+    ) -> bool:
+        """
+        Send MGMT_OP_LOAD_CONN_PARAM; return False only when sending failed.
+
+        ``loaded_msg`` is logged at debug with the address and ``loaded_args``
+        once the command is sent.
+
+        ENOMEM is reported as sent, on a best-effort basis. Its usual cause is
+        our mgmt receive queue being full: the kernel stores the parameters and
+        then cannot queue the command-complete reply, so send() fails even
+        though the parameters are most likely applied. The same error is also
+        returned when the kernel cannot queue a rejection (an invalid index or
+        invalid parameters) or cannot allocate the command, so ENOMEM logs a
+        warning at most once per adapter per ``CONN_PARAM_ENOMEM_WARN_INTERVAL``
+        and at debug in between.
+        """
+        if TYPE_CHECKING:
+            assert self.protocol is not None
         try:
             header = COMMAND_HEADER_PACK(
-                MGMT_OP_LOAD_CONN_PARAM,  # opcode
-                adapter_idx,  # controller index
-                len(cmd_data),  # parameter length
+                MGMT_OP_LOAD_CONN_PARAM, adapter_idx, len(cmd_data)
             )
-            self.protocol._write_to_socket(header + cmd_data)
-            _LOGGER.debug(
-                "Loaded conn params for %s: interval=%d-%d, latency=%d, timeout=%d",
-                address,
-                min_interval,
-                max_interval,
-                latency,
-                timeout,
-            )
-        except Exception:
-            _LOGGER.exception("Failed to load conn params")
-            return False
-        else:
+            self.protocol._write_to_socket(header + cmd_data, quiet_enomem=True)
+        except Exception as ex:
+            if not _is_enomem(ex):
+                _LOGGER.exception("Failed to load conn params")
+                return False
+            self._log_conn_param_enomem(adapter_idx, address)
             return True
+        _LOGGER.debug(loaded_msg, address, *loaded_args)
+        return True
+
+    def _log_conn_param_enomem(self, adapter_idx: int, address: str) -> None:
+        """Log an ENOMEM from load conn params, rate limited per adapter."""
+        now = monotonic_time_coarse()
+        last_warned, suppressed = self._conn_param_enomem_log.get(
+            adapter_idx, (None, 0)
+        )
+        if (
+            last_warned is not None
+            and now - last_warned < CONN_PARAM_ENOMEM_WARN_INTERVAL
+        ):
+            self._conn_param_enomem_log[adapter_idx] = (last_warned, suppressed + 1)
+            _LOGGER.debug(
+                "hci%u: Sending conn params for %s returned ENOMEM",
+                adapter_idx,
+                address,
+            )
+            return
+        self._conn_param_enomem_log[adapter_idx] = (now, 0)
+        _LOGGER.warning(
+            "hci%u: Sending conn params for %s returned ENOMEM (%d more since the"
+            " last warning): most likely the mgmt receive queue was full and the"
+            " parameters were applied, but the command may have been rejected",
+            adapter_idx,
+            address,
+            suppressed,
+        )
 
     def load_conn_params_explicit(
         self,
@@ -1338,25 +1412,14 @@ class MGMTBluetoothCtl:
             timeout,
         )
 
-        # Send the command
-        try:
-            header = COMMAND_HEADER_PACK(
-                MGMT_OP_LOAD_CONN_PARAM,  # opcode
-                adapter_idx,  # controller index
-                len(cmd_data),  # parameter length
-            )
-            self.protocol._write_to_socket(header + cmd_data)
-            _LOGGER.debug(
-                "Loaded explicit conn params for %s:"
-                " interval=%d-%d, latency=%d, timeout=%d",
-                address,
-                min_interval,
-                max_interval,
-                latency,
-                timeout,
-            )
-        except Exception:
-            _LOGGER.exception("Failed to load conn params")
-            return False
-        else:
-            return True
+        return self._send_load_conn_param(
+            adapter_idx,
+            address,
+            cmd_data,
+            "Loaded explicit conn params for %s:"
+            " interval=%d-%d, latency=%d, timeout=%d",
+            min_interval,
+            max_interval,
+            latency,
+            timeout,
+        )
