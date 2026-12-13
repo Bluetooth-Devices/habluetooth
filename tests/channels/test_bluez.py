@@ -1095,35 +1095,66 @@ def _ctl_with_send_error(
     return ctl, mock_socket
 
 
-def _load_fast(ctl: MGMTBluetoothCtl) -> bool:
+def _load_fast(ctl: MGMTBluetoothCtl, adapter_idx: int = 0) -> bool:
     return ctl.load_conn_params(
-        0, "AA:BB:CC:DD:EE:FF", BDADDR_LE_PUBLIC, ConnectParams.FAST
+        adapter_idx, "AA:BB:CC:DD:EE:FF", BDADDR_LE_PUBLIC, ConnectParams.FAST
     )
 
 
-def _load_explicit(ctl: MGMTBluetoothCtl) -> bool:
+def _load_explicit(ctl: MGMTBluetoothCtl, adapter_idx: int = 0) -> bool:
     return ctl.load_conn_params_explicit(
-        0, "AA:BB:CC:DD:EE:FF", BDADDR_LE_PUBLIC, 800, 800, 0, 300
+        adapter_idx, "AA:BB:CC:DD:EE:FF", BDADDR_LE_PUBLIC, 800, 800, 0, 300
     )
 
 
 @pytest.mark.parametrize("load", [_load_fast, _load_explicit])
-def test_load_conn_params_enomem_counts_as_applied(
+def test_load_conn_params_enomem_counts_as_sent(
     event_loop: asyncio.AbstractEventLoop,
     caplog: pytest.LogCaptureFixture,
-    load: Callable[[MGMTBluetoothCtl], bool],
+    load: Callable[..., bool],
 ) -> None:
-    """ENOMEM means only the kernel's reply was dropped; the params applied."""
+    """ENOMEM counts as sent; each adapter warns once, then logs at debug."""
     ctl, mock_socket = _ctl_with_send_error(
         event_loop, OSError(errno.ENOMEM, "Cannot allocate memory")
     )
 
+    def _logged() -> list[tuple[int, str]]:
+        records = [(r.levelno, r.getMessage()) for r in caplog.records]
+        caplog.clear()
+        return records
+
     with caplog.at_level(logging.DEBUG):
         assert load(ctl) is True
+        first = _logged()
+        assert load(ctl) is True
+        second = _logged()
+        assert load(ctl, 1) is True
+        other_adapter = _logged()
 
-    mock_socket.send.assert_called_once()
-    assert not [r for r in caplog.records if r.levelno >= logging.WARNING]
-    assert "mgmt receive queue was full" in caplog.text
+    assert mock_socket.send.call_count == 3
+    # One line per load: no traceback and no separate "Loaded" debug line.
+    assert [level for level, _ in first] == [logging.WARNING]
+    assert first[0][1].startswith("hci0: Sent conn params for AA:BB:CC:DD:EE:FF")
+    assert "most likely applied" in first[0][1]
+    assert [level for level, _ in second] == [logging.DEBUG]
+    assert "mgmt receive queue was full" in second[0][1]
+    assert [level for level, _ in other_adapter] == [logging.WARNING]
+    assert other_adapter[0][1].startswith("hci1: ")
+
+
+@pytest.mark.parametrize("load", [_load_fast, _load_explicit])
+def test_load_conn_params_invalid_adapter_index(
+    event_loop: asyncio.AbstractEventLoop,
+    caplog: pytest.LogCaptureFixture,
+    load: Callable[..., bool],
+) -> None:
+    """An adapter index that does not fit the header fails instead of raising."""
+    ctl, mock_socket = _ctl_with_send_error(event_loop, OSError(errno.EIO, "unused"))
+
+    assert load(ctl, 65536) is False
+
+    mock_socket.send.assert_not_called()
+    assert "Failed to load conn params" in caplog.text
 
 
 @pytest.mark.parametrize("load", [_load_fast, _load_explicit])

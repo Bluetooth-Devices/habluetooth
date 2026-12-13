@@ -606,6 +606,9 @@ class MGMTBluetoothCtl:
         self._reconnect_task: asyncio.Task[None] | None = None
         self._on_connection_lost_future: asyncio.Future[None] | None = None
         self._shutting_down = False
+        # Adapters that have already logged a WARNING for an ENOMEM on
+        # MGMT_OP_LOAD_CONN_PARAM; later ones only log at debug.
+        self._conn_param_enomem_warned: set[int] = set()
         # Set once setup() confirms NET_ADMIN/NET_RAW; the same privileges that
         # allow the capability probe allow driving discovery over the socket.
         self.can_discover = False
@@ -1240,46 +1243,62 @@ class MGMTBluetoothCtl:
             timeout,  # timeout
         )
 
-        if not self._send_load_conn_param(adapter_idx, address, cmd_data):
-            return False
-        _LOGGER.debug(
-            "Loaded conn params for %s: interval=%d-%d, latency=%d, timeout=%d",
+        return self._send_load_conn_param(
+            adapter_idx,
             address,
+            cmd_data,
+            "Loaded conn params for %s: interval=%d-%d, latency=%d, timeout=%d",
             min_interval,
             max_interval,
             latency,
             timeout,
         )
-        return True
 
     def _send_load_conn_param(
-        self, adapter_idx: int, address: str, cmd_data: bytes
+        self,
+        adapter_idx: int,
+        address: str,
+        cmd_data: bytes,
+        loaded_msg: str,
+        *loaded_args: int,
     ) -> bool:
         """
-        Send MGMT_OP_LOAD_CONN_PARAM and return whether the kernel applied it.
+        Send MGMT_OP_LOAD_CONN_PARAM; return False only when sending failed.
 
-        The kernel stores the parameters before it queues the command-complete
-        reply on our socket. When our receive queue is full, queueing that
-        reply fails and send() raises ENOMEM, but the parameters are already
-        applied, so ENOMEM counts as success.
+        ``loaded_msg`` is logged at debug with the address and ``loaded_args``
+        once the command is sent.
+
+        ENOMEM is reported as sent, on a best-effort basis. Its usual cause is
+        our mgmt receive queue being full: the kernel stores the parameters and
+        then cannot queue the command-complete reply, so send() fails even
+        though the parameters are most likely applied. The same error is also
+        returned when the kernel cannot queue a rejection (an invalid index or
+        invalid parameters) or cannot allocate the command, so the first
+        ENOMEM per adapter is logged as a warning.
         """
         if TYPE_CHECKING:
             assert self.protocol is not None
-        header = COMMAND_HEADER_PACK(
-            MGMT_OP_LOAD_CONN_PARAM, adapter_idx, len(cmd_data)
-        )
         try:
+            header = COMMAND_HEADER_PACK(
+                MGMT_OP_LOAD_CONN_PARAM, adapter_idx, len(cmd_data)
+            )
             self.protocol._write_to_socket(header + cmd_data, quiet_enomem=True)
         except Exception as ex:
             if not _is_enomem(ex):
                 _LOGGER.exception("Failed to load conn params")
                 return False
-            _LOGGER.debug(
-                "hci%u: Loaded conn params for %s; the kernel dropped its reply"
-                " because the mgmt receive queue was full",
+            warned = self._conn_param_enomem_warned
+            _LOGGER.log(
+                logging.DEBUG if adapter_idx in warned else logging.WARNING,
+                "hci%u: Sent conn params for %s, but the reply was dropped because"
+                " the mgmt receive queue was full (ENOMEM); the parameters were"
+                " most likely applied",
                 adapter_idx,
                 address,
             )
+            warned.add(adapter_idx)
+            return True
+        _LOGGER.debug(loaded_msg, address, *loaded_args)
         return True
 
     def load_conn_params_explicit(
@@ -1329,15 +1348,14 @@ class MGMTBluetoothCtl:
             timeout,
         )
 
-        if not self._send_load_conn_param(adapter_idx, address, cmd_data):
-            return False
-        _LOGGER.debug(
+        return self._send_load_conn_param(
+            adapter_idx,
+            address,
+            cmd_data,
             "Loaded explicit conn params for %s:"
             " interval=%d-%d, latency=%d, timeout=%d",
-            address,
             min_interval,
             max_interval,
             latency,
             timeout,
         )
-        return True
