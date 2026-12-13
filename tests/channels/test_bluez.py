@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import errno
 import logging
 import re
 from typing import TYPE_CHECKING, Any
@@ -12,6 +13,7 @@ import pytest
 from btsocket.btmgmt_socket import BluetoothSocketError
 
 from habluetooth.channels.bluez import (
+    CONN_PARAM_ENOMEM_WARN_INTERVAL,
     IO_CAPABILITY_NO_INPUT_NO_OUTPUT,
     MGMT_OP_ADD_ADV_PATTERNS_MONITOR,
     MGMT_OP_DISCONNECT,
@@ -47,6 +49,7 @@ from habluetooth.const import (
     MEDIUM_CONN_TIMEOUT,
     MEDIUM_MAX_CONN_INTERVAL,
     MEDIUM_MIN_CONN_INTERVAL,
+    PASSIVE_SCAN_FLAGS,
     ConnectParams,
 )
 from habluetooth.scanner_bleak import HaScanner
@@ -67,6 +70,7 @@ class MockHaScanner(HaScanner):
         self.connectable = True
         # Mock the method that will be called
         self._async_on_raw_advertisement: Any = Mock()
+        self._async_on_discovering: Any = Mock()
 
 
 @pytest.fixture
@@ -158,8 +162,11 @@ def test_connection_lost_no_exception(
     assert "Bluetooth management socket connection closed" in caplog.text
 
 
+@pytest.mark.parametrize("address_type", [BDADDR_LE_PUBLIC, BDADDR_LE_RANDOM])
 def test_data_received_device_found(
-    event_loop: asyncio.AbstractEventLoop, mock_scanner: MockHaScanner
+    event_loop: asyncio.AbstractEventLoop,
+    mock_scanner: MockHaScanner,
+    address_type: int,
 ) -> None:
     """Test data_received handles DEVICE_FOUND event."""
     future = event_loop.create_future()
@@ -184,7 +191,7 @@ def test_data_received_device_found(
     header += param_len.to_bytes(2, "little")
 
     params = b"\xaa\xbb\xcc\xdd\xee\xff"  # address (reversed)
-    params += b"\x01"  # address_type
+    params += bytes((address_type,))
     params += b"\xc8"  # rssi = -56 (200 - 256)
     params += b"\x00\x00\x00\x00"  # flags
     params += len(ad_data).to_bytes(2, "little")  # ad_data_len
@@ -197,7 +204,7 @@ def test_data_received_device_found(
         expected_address,
         -56,
         ad_data,
-        make_bluez_details(expected_address, "hci0"),
+        make_bluez_details(expected_address, "hci0", address_type),
         ANY,
     )
 
@@ -291,7 +298,7 @@ def test_data_received_adv_monitor_device_found(
         expected_address,
         100,
         ad_data,
-        make_bluez_details(expected_address, "hci0"),
+        make_bluez_details(expected_address, "hci0", BDADDR_LE_RANDOM),
         ANY,
     )
 
@@ -571,7 +578,7 @@ def test_data_received_partial_then_multiple_events(
         second_address,
         100,
         ad_data2,
-        make_bluez_details(second_address, "hci0"),
+        make_bluez_details(second_address, "hci0", BDADDR_LE_RANDOM),
         ANY,
     )
 
@@ -1072,6 +1079,185 @@ def test_load_conn_params_explicit_transport_error(
 
     assert result is False
     assert "Failed to load conn params" in caplog.text
+
+
+def _ctl_with_send_error(
+    event_loop: asyncio.AbstractEventLoop, error: Exception
+) -> tuple[MGMTBluetoothCtl, Mock]:
+    """Return a ctl whose real protocol writes to a socket raising ``error``."""
+    mock_socket = Mock()
+    mock_socket.send = Mock(side_effect=error)
+    protocol = BluetoothMGMTProtocol(
+        event_loop.create_future(),
+        {},
+        Mock(),
+        Mock(return_value=False),
+        mock_socket,
+        {},
+    )
+    protocol.transport = Mock()
+    ctl = MGMTBluetoothCtl(5.0, {})
+    ctl.protocol = protocol
+    return ctl, mock_socket
+
+
+def _load_fast(ctl: MGMTBluetoothCtl, adapter_idx: int = 0) -> bool:
+    return ctl.load_conn_params(
+        adapter_idx, "AA:BB:CC:DD:EE:FF", BDADDR_LE_PUBLIC, ConnectParams.FAST
+    )
+
+
+def _load_explicit(ctl: MGMTBluetoothCtl, adapter_idx: int = 0) -> bool:
+    return ctl.load_conn_params_explicit(
+        adapter_idx, "AA:BB:CC:DD:EE:FF", BDADDR_LE_PUBLIC, 800, 800, 0, 300
+    )
+
+
+def _logged(caplog: pytest.LogCaptureFixture) -> list[tuple[int, str]]:
+    records = [(r.levelno, r.getMessage()) for r in caplog.records]
+    caplog.clear()
+    return records
+
+
+@pytest.mark.parametrize("load", [_load_fast, _load_explicit])
+def test_load_conn_params_enomem_counts_as_sent(
+    event_loop: asyncio.AbstractEventLoop,
+    caplog: pytest.LogCaptureFixture,
+    load: Callable[..., bool],
+) -> None:
+    """ENOMEM counts as sent; each adapter warns, then logs at debug."""
+    ctl, mock_socket = _ctl_with_send_error(
+        event_loop, OSError(errno.ENOMEM, "Cannot allocate memory")
+    )
+
+    with (
+        patch("habluetooth.channels.bluez.monotonic_time_coarse", return_value=100.0),
+        caplog.at_level(logging.DEBUG),
+    ):
+        assert load(ctl) is True
+        first = _logged(caplog)
+        assert load(ctl) is True
+        second = _logged(caplog)
+        assert load(ctl, 1) is True
+        other_adapter = _logged(caplog)
+
+    assert mock_socket.send.call_count == 3
+    # One line per load: no traceback and no separate "Loaded" debug line.
+    assert [level for level, _ in first] == [logging.WARNING]
+    assert first[0][1].startswith(
+        "hci0: Sending conn params for AA:BB:CC:DD:EE:FF returned ENOMEM"
+        " (0 more since the last warning)"
+    )
+    assert "may have been rejected" in first[0][1]
+    assert [level for level, _ in second] == [logging.DEBUG]
+    assert "returned ENOMEM" in second[0][1]
+    assert [level for level, _ in other_adapter] == [logging.WARNING]
+    assert other_adapter[0][1].startswith("hci1: ")
+
+
+def test_load_conn_params_enomem_warns_again_after_interval(
+    event_loop: asyncio.AbstractEventLoop,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """After the interval the next ENOMEM warns again with the count since."""
+    ctl, _ = _ctl_with_send_error(
+        event_loop, OSError(errno.ENOMEM, "Cannot allocate memory")
+    )
+    interval = CONN_PARAM_ENOMEM_WARN_INTERVAL
+
+    with (
+        patch("habluetooth.channels.bluez.monotonic_time_coarse") as mock_time,
+        caplog.at_level(logging.DEBUG),
+    ):
+        mock_time.return_value = 100.0
+        _load_fast(ctl)
+        mock_time.return_value = 100.0 + interval - 1
+        _load_fast(ctl)
+        _load_fast(ctl)
+        assert [level for level, _ in _logged(caplog)] == [
+            logging.WARNING,
+            logging.DEBUG,
+            logging.DEBUG,
+        ]
+        mock_time.return_value = 100.0 + interval
+        _load_fast(ctl)
+        again = _logged(caplog)
+        _load_fast(ctl)
+        after = _logged(caplog)
+
+    assert [level for level, _ in again] == [logging.WARNING]
+    assert "(2 more since the last warning)" in again[0][1]
+    assert [level for level, _ in after] == [logging.DEBUG]
+
+
+def test_load_conn_params_enomem_warns_again_after_reconnect(
+    event_loop: asyncio.AbstractEventLoop,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """Losing the mgmt socket resets the warning state."""
+    ctl, _ = _ctl_with_send_error(
+        event_loop, OSError(errno.ENOMEM, "Cannot allocate memory")
+    )
+
+    with (
+        patch("habluetooth.channels.bluez.monotonic_time_coarse", return_value=100.0),
+        caplog.at_level(logging.DEBUG),
+    ):
+        _load_fast(ctl)
+        _load_fast(ctl)
+        _logged(caplog)
+        ctl._on_connection_lost()
+        caplog.clear()
+        _load_fast(ctl)
+        after_reconnect = _logged(caplog)
+
+    assert [level for level, _ in after_reconnect] == [logging.WARNING]
+    assert "(0 more since the last warning)" in after_reconnect[0][1]
+
+
+@pytest.mark.parametrize("load", [_load_fast, _load_explicit])
+def test_load_conn_params_invalid_adapter_index(
+    event_loop: asyncio.AbstractEventLoop,
+    caplog: pytest.LogCaptureFixture,
+    load: Callable[..., bool],
+) -> None:
+    """An adapter index that does not fit the header fails instead of raising."""
+    ctl, mock_socket = _ctl_with_send_error(event_loop, OSError(errno.EIO, "unused"))
+
+    assert load(ctl, 65536) is False
+
+    mock_socket.send.assert_not_called()
+    assert "Failed to load conn params" in caplog.text
+
+
+@pytest.mark.parametrize("load", [_load_fast, _load_explicit])
+def test_load_conn_params_other_oserror_still_fails(
+    event_loop: asyncio.AbstractEventLoop,
+    caplog: pytest.LogCaptureFixture,
+    load: Callable[[MGMTBluetoothCtl], bool],
+) -> None:
+    """Errors other than ENOMEM still fail and log as before."""
+    ctl, _ = _ctl_with_send_error(event_loop, OSError(errno.EIO, "I/O error"))
+
+    assert load(ctl) is False
+
+    errors = [r.getMessage() for r in caplog.records if r.levelno == logging.ERROR]
+    assert errors == ["Failed to write to mgmt socket", "Failed to load conn params"]
+
+
+def test_write_to_socket_enomem_logged_for_other_commands(
+    event_loop: asyncio.AbstractEventLoop, caplog: pytest.LogCaptureFixture
+) -> None:
+    """Without quiet_enomem, ENOMEM is still logged and re-raised."""
+    ctl, _ = _ctl_with_send_error(
+        event_loop, OSError(errno.ENOMEM, "Cannot allocate memory")
+    )
+    assert ctl.protocol is not None
+
+    with pytest.raises(OSError, match="Cannot allocate memory"):
+        ctl.protocol._write_to_socket(b"\x25\x00\x00\x00\x00\x00")
+
+    assert "Failed to write to mgmt socket" in caplog.text
 
 
 def test_kernel_bug_workaround_send_returns_zero(
@@ -1979,6 +2165,15 @@ async def test_stop_discovery_busy_is_not_success() -> None:
 
 
 @pytest.mark.asyncio
+async def test_stop_discovery_rejected_means_already_stopped() -> None:
+    """REJECTED on stop means the kernel window already ended: stopped."""
+    mgmt_ctl, mock_protocol = _mgmt_ctl_with_mock_protocol()
+    mock_protocol.command_response = _stub_command_response(0x0B)
+
+    assert await mgmt_ctl.stop_discovery(0) is True
+
+
+@pytest.mark.asyncio
 async def test_discovery_command_timeout() -> None:
     """A command whose response never arrives times out and reports failure."""
     mgmt_ctl, mock_protocol = _mgmt_ctl_with_mock_protocol()
@@ -2091,7 +2286,7 @@ async def test_command_response_for_unregistered_command_is_ignored() -> None:
 
 @pytest.mark.asyncio
 async def test_add_adv_pattern_monitor_success() -> None:
-    """add_adv_pattern_monitor returns the handle and sends a match-all monitor."""
+    """add_adv_pattern_monitor returns the handle and sends the FLAGS patterns."""
     mgmt_ctl, mock_protocol = _mgmt_ctl_with_mock_protocol()
     # Command complete returns the assigned monitor handle (uint16 little-endian).
     mock_protocol.command_response = _stub_command_response(0x00, b"\x07\x00")
@@ -2100,9 +2295,15 @@ async def test_add_adv_pattern_monitor_success() -> None:
 
     sent = mock_protocol._write_to_socket.call_args[0][0]
     assert sent[0:2] == MGMT_OP_ADD_ADV_PATTERNS_MONITOR.to_bytes(2, "little")
-    # param_len 1, pattern_count 0 (match all)
-    assert sent[4:6] == b"\x01\x00"
-    assert sent[6] == 0x00
+    params = sent[6:]
+    assert int.from_bytes(sent[4:6], "little") == len(params)
+    # The kernel rejects a monitor without patterns, so there must be some.
+    assert PASSIVE_SCAN_FLAGS
+    # Pattern count, then per pattern: AD type FLAGS, offset 0, length 1, and
+    # the value padded to 31 bytes.
+    assert params == bytes((len(PASSIVE_SCAN_FLAGS),)) + b"".join(
+        bytes((0x01, 0, 1, flags)) + bytes(30) for flags in PASSIVE_SCAN_FLAGS
+    )
 
 
 @pytest.mark.asyncio
@@ -2178,11 +2379,25 @@ def test_bytes_mac_to_str() -> None:
     assert bytes_mac_to_str(b"\xff\xee\xdd\xcc\xbb\xaa") == "AA:BB:CC:DD:EE:FF"
 
 
-def test_make_bluez_details() -> None:
-    """Test make_bluez_details."""
-    assert make_bluez_details("AA:BB:CC:DD:EE:FF", "hci0") == {
+@pytest.mark.parametrize(
+    ("address_type", "expected_type", "expected_prop"),
+    [
+        (None, BDADDR_LE_PUBLIC, "public"),
+        (BDADDR_LE_PUBLIC, BDADDR_LE_PUBLIC, "public"),
+        (BDADDR_LE_RANDOM, BDADDR_LE_RANDOM, "random"),
+        # BR/EDR never comes from LE discovery; treat it as LE public.
+        (0x00, BDADDR_LE_PUBLIC, "public"),
+    ],
+)
+def test_make_bluez_details(
+    address_type: int | None, expected_type: int, expected_prop: str
+) -> None:
+    """Test make_bluez_details carries the LE address type."""
+    args = () if address_type is None else (address_type,)
+    assert make_bluez_details("AA:BB:CC:DD:EE:FF", "hci0", *args) == {
         "path": "/org/bluez/hci0/dev_AA_BB_CC_DD_EE_FF",
-        "props": {"Adapter": "/org/bluez/hci0"},
+        "address_type": expected_type,
+        "props": {"Adapter": "/org/bluez/hci0", "AddressType": expected_prop},
     }
 
 
@@ -2721,3 +2936,29 @@ async def test_user_reply_rejects_out_of_range_passkey() -> None:
         is False
     )
     mock_protocol._write_to_socket.assert_not_called()
+
+
+@pytest.mark.parametrize(("flag", "expected"), [(b"\x00", False), (b"\x01", True)])
+def test_data_received_discovering_event(
+    event_loop: asyncio.AbstractEventLoop,
+    mock_scanner: MockHaScanner,
+    flag: bytes,
+    expected: bool,
+) -> None:
+    """MGMT_EV_DISCOVERING reaches the scanner of its controller."""
+    other = MockHaScanner()
+    protocol = BluetoothMGMTProtocol(
+        event_loop.create_future(),
+        {0: mock_scanner, 1: other},
+        Mock(),
+        Mock(return_value=False),
+        Mock(),
+        {},
+    )
+    # address type LE (0x06), then the discovering flag; then a frame for an
+    # unknown controller and a truncated one, both ignored.
+    protocol.data_received(b"\x13\x00\x00\x00\x02\x00\x06" + flag)
+    protocol.data_received(b"\x13\x00\x05\x00\x02\x00\x06" + flag)
+    protocol.data_received(b"\x13\x00\x00\x00\x01\x00\x06")
+    mock_scanner._async_on_discovering.assert_called_once_with(expected)
+    other._async_on_discovering.assert_not_called()

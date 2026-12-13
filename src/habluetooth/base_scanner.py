@@ -655,6 +655,9 @@ class BaseHaScanner:
         self._replace_merged_data(prev_info, [], {}, {}, None)
         self._fresh_advertisement_data.pop(address, None)
 
+    def _async_on_discovering(self, discovering: bool) -> None:
+        """Handle mgmt discovery starting or stopping; only HaScannerMgmt cares."""
+
     def _async_on_raw_advertisement(
         self,
         address: _str,

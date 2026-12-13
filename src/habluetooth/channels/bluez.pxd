@@ -10,6 +10,7 @@ cdef unsigned short MGMT_OP_GET_CONNECTIONS
 cdef unsigned short MGMT_OP_LOAD_CONN_PARAM
 cdef unsigned short MGMT_EV_CMD_COMPLETE
 cdef unsigned short MGMT_EV_CMD_STATUS
+cdef unsigned short MGMT_EV_DISCOVERING
 
 cdef class BluetoothMGMTProtocol:
 
@@ -39,6 +40,7 @@ cdef class BluetoothMGMTProtocol:
         rssi="short",
         data="bytes",
         parse_offset="unsigned short",
+        address_type="unsigned char",
         address_str=str,
         scanner=BaseHaScanner,
         opcode="unsigned short",
