@@ -1,5 +1,19 @@
 # Changelog
 
+## v8.1.0 (2026-12-13)
+
+### Features
+
+
+- Support bleak 3.1.0 ([`cd5bd1d`](https://github.com/Bluetooth-Devices/habluetooth/commit/cd5bd1de259fa32ff93b74f2ba10b3f545e84293))
+
+
+### Bug fixes
+
+
+- Keep passive or_patterns on scanners rebuilt during an active window ([`e21c782`](https://github.com/Bluetooth-Devices/habluetooth/commit/e21c782319817c97ce94df3843c6d299b80a74ab))
+
+
 ## v8.0.0 (2026-12-12)
 
 ### Bug fixes
