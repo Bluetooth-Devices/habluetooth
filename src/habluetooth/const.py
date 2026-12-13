@@ -221,6 +221,12 @@ MEDIUM_CONN_LATENCY: Final = 0  # No latency
 MEDIUM_CONN_TIMEOUT: Final = 800  # 800 * 10ms = 8s
 
 # Bluetooth address types
+# FLAGS AD values a passive scan matches. Passive scanning, over BlueZ D-Bus
+# or a mgmt advertisement monitor, only reports advertisements matching a
+# pattern, and a monitor holds at most 16. Values seen in the wild:
+# Bluetooth-Devices/habluetooth#31 (0x02) and #615.
+PASSIVE_SCAN_FLAGS: Final = (0x02, 0x04, 0x05, 0x06, 0x18, 0x1A)
+
 BDADDR_BREDR: Final = 0x00
 BDADDR_LE_PUBLIC: Final = 0x01
 BDADDR_LE_RANDOM: Final = 0x02
