@@ -10,6 +10,7 @@ from struct import Struct
 from struct import error as struct_error
 from typing import TYPE_CHECKING, Any, cast
 
+from bleak.assigned_numbers import AdvertisementDataType
 from bluetooth_data_tools import monotonic_time_coarse
 from btsocket import btmgmt_socket
 from btsocket.btmgmt_socket import BluetoothSocketError
@@ -101,12 +102,11 @@ MONITOR_HANDLE_PACK = MONITOR_HANDLE_STRUCT.pack
 MONITOR_HANDLE_UNPACK = MONITOR_HANDLE_STRUCT.unpack
 # One mgmt_adv_pattern: AD type, offset, length, then a fixed 31-byte value.
 ADV_PATTERN_STRUCT = Struct("<BBB31s")
-AD_TYPE_FLAGS = 0x01
 # ADD_ADV_PATTERNS_MONITOR parameters: pattern count, then the patterns. The
 # kernel rejects a monitor without patterns (INVALID_PARAMS), and mgmt has no
 # match-all, so match the FLAGS values HaScanner's passive scan uses.
 PASSIVE_MONITOR_PATTERNS = bytes((len(PASSIVE_SCAN_FLAGS),)) + b"".join(
-    ADV_PATTERN_STRUCT.pack(AD_TYPE_FLAGS, 0, 1, bytes((flags,)))
+    ADV_PATTERN_STRUCT.pack(AdvertisementDataType.FLAGS, 0, 1, bytes((flags,)))
     for flags in PASSIVE_SCAN_FLAGS
 )
 # DISCONNECT carries bdaddr (6) + address type (1).

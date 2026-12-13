@@ -2104,13 +2104,12 @@ async def test_add_adv_pattern_monitor_success() -> None:
     params = sent[6:]
     assert int.from_bytes(sent[4:6], "little") == len(params)
     # The kernel rejects a monitor without patterns, so there must be some.
-    assert params[0] == len(PASSIVE_SCAN_FLAGS) > 0
-    patterns = params[1:]
-    assert len(patterns) == 34 * len(PASSIVE_SCAN_FLAGS)
-    for i, flags in enumerate(PASSIVE_SCAN_FLAGS):
-        pattern = patterns[34 * i : 34 * (i + 1)]
-        # AD type FLAGS, offset 0, length 1, value padded to 31 bytes.
-        assert pattern == bytes((0x01, 0, 1, flags)) + bytes(30)
+    assert PASSIVE_SCAN_FLAGS
+    # Pattern count, then per pattern: AD type FLAGS, offset 0, length 1, and
+    # the value padded to 31 bytes.
+    assert params == bytes((len(PASSIVE_SCAN_FLAGS),)) + b"".join(
+        bytes((0x01, 0, 1, flags)) + bytes(30) for flags in PASSIVE_SCAN_FLAGS
+    )
 
 
 @pytest.mark.asyncio
