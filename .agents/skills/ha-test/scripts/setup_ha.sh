@@ -47,6 +47,9 @@ print("habluetooth", habluetooth.__version__, "from", pathlib.Path(b.__file__).n
 if not b.__file__.endswith((".so", ".pyd")):
     sys.exit("habluetooth is not compiled; check the Cython build")
 PY
+# Other integrations' requirement installs apply Home Assistant's package
+# constraints, which would reinstall the pinned habluetooth over this build.
+"$(dirname "$0")/pin_constraints.sh" "$scratch" habluetooth
 # The bluetooth integration pins a habluetooth release; without
 # --skip-pip-packages Home Assistant installs it over this build at startup.
 echo "start with: $scratch/venv/bin/hass -c $scratch/config --skip-pip-packages habluetooth > $scratch/hass.out 2>&1"
