@@ -741,10 +741,7 @@ class BaseHaScanner:
                 prev_name is local_name
                 or not local_name
                 or prev_name == local_name
-                or (
-                    len(prev_name) >= len(local_name)
-                    and prev_name.casefold().startswith(local_name.casefold())
-                )
+                or prev_name.casefold().startswith(local_name.casefold())
             ):
                 info.name = prev_name
             else:

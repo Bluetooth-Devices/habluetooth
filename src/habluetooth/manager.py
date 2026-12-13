@@ -1213,6 +1213,12 @@ class BluetoothManager:
         the old name keeps reporting it on nameless frames, and the rename
         rule would let it overwrite the new one, so the cache would flap
         between scanners for as long as the device advertises.
+
+        The stored raw bytes are left as they are on purpose, so a stored
+        name can disagree with its raw payload. The unchanged-raw shortcut
+        then keeps reporting the synced name until that scanner's raw
+        bytes change. Clearing raw would re-parse the next frame and bring
+        back the flapping when scanners hear different names.
         """
         for scanner in self._sources.values():
             info = scanner._previous_service_info.get(address)

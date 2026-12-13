@@ -645,3 +645,35 @@ async def test_restored_wrong_name_recovers() -> None:
 
     restored_cancel()
     restored_unsetup()
+
+
+@pytest.mark.usefixtures("enable_bluetooth")
+@pytest.mark.asyncio
+async def test_alternating_unrelated_names_follow_newest() -> None:
+    """
+    Unrelated names alternating on one address each replace the other.
+
+    This is the deliberate trade of the rename rule: the newest heard name
+    wins, so a device that really alternates names follows each frame.
+    """
+    manager = get_manager()
+    connector = HaBluetoothConnector(
+        MockBleakClient, "mock_bleak_client", lambda: False
+    )
+    scanner = _SeedFakeScanner("esp32", "esp32", connector, True)
+    unsetup = scanner.async_setup()
+    cancel = manager.async_register_scanner(scanner)
+    address = "5C:E7:53:00:00:94"
+
+    for raw, name in (
+        (_REAL_RAW, _REAL_NAME),
+        (_FOREIGN_RAW, _FOREIGN_NAME),
+        (_REAL_RAW, _REAL_NAME),
+        (_FOREIGN_RAW, _FOREIGN_NAME),
+    ):
+        scanner.inject_raw_advertisement(address, -70, raw)
+        assert scanner._previous_service_info[address].name == name
+        assert manager._name_cache[address] == name
+
+    cancel()
+    unsetup()
