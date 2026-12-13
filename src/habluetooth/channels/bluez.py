@@ -420,8 +420,16 @@ class BluetoothMGMTProtocol:
         self.connected = False
         if TYPE_CHECKING:
             assert self._loop is not None
-        self._loop.remove_reader(self._fd)
-        self._sock.close()
+        # Neither step may skip failing the waiting commands or the loss
+        # report, so the protocol never ends up closed but unreported.
+        try:
+            self._loop.remove_reader(self._fd)
+        except Exception:
+            _LOGGER.debug("Failed to remove the mgmt socket reader", exc_info=True)
+        try:
+            self._sock.close()
+        except OSError:
+            _LOGGER.debug("Failed to close the mgmt socket", exc_info=True)
         if self._pending_commands:
             pending = self._pending_commands
             self._pending_commands = {}

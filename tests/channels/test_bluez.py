@@ -2827,6 +2827,29 @@ async def test_close_fails_pending_commands() -> None:
 
 
 @pytest.mark.asyncio
+async def test_failed_teardown_still_fails_commands_and_reports_loss(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """Test a raising remove_reader or close still fails waiters and reports."""
+    caplog.set_level(logging.DEBUG)
+    on_connection_lost = Mock()
+    protocol, sock, loop = _started_protocol([], on_connection_lost)
+    loop.remove_reader.side_effect = RuntimeError("loop is closing")
+    sock.close = Mock(side_effect=OSError(errno.EBADF, "Bad file descriptor"))  # type: ignore[method-assign]
+
+    async with protocol.command_response(MGMT_OP_START_DISCOVERY, 0) as discovery:
+        protocol._fail(None)
+        with pytest.raises(ConnectionError):
+            await discovery
+
+    assert protocol.connected is False
+    on_connection_lost.assert_called_once()
+    assert "Failed to remove the mgmt socket reader" in caplog.text
+    assert "Failed to close the mgmt socket" in caplog.text
+    assert protocol.close() is False
+
+
+@pytest.mark.asyncio
 async def test_send_command_fails_fast_when_socket_drops(
     caplog: pytest.LogCaptureFixture,
 ) -> None:
