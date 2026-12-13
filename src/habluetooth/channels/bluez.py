@@ -254,13 +254,7 @@ def bytes_mac_to_str(mac: bytes) -> str:
 def make_bluez_details(
     address: str, adapter: str, address_type: int = BDADDR_LE_PUBLIC
 ) -> dict[str, Any]:
-    """
-    Make the BlueZ details dict for a raw advertisement.
-
-    ``address_type`` is the mgmt address type of the advertisement. Clients
-    connect with it (``address_type``), and ``props.AddressType`` mirrors the
-    BlueZ D-Bus property so code written for bleak's BlueZ backend reads it too.
-    """
+    """Make the details dict for a raw advert, with BlueZ's props.AddressType."""
     base_path = f"/org/bluez/{adapter}"
     random = address_type == BDADDR_LE_RANDOM
     return {

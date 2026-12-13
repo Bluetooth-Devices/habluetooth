@@ -3418,18 +3418,12 @@ async def test_connect_no_scanners_raises_no_backend() -> None:
         await client.connect()
 
 
-@pytest.mark.parametrize(
-    ("mgmt_type", "expected"),
-    [(BDADDR_LE_PUBLIC, BDADDR_LE_PUBLIC), (BDADDR_LE_RANDOM, BDADDR_LE_RANDOM)],
-)
-def test_get_device_address_type_from_mgmt_details(
-    mgmt_type: int, expected: int
-) -> None:
+@pytest.mark.parametrize("address_type", [BDADDR_LE_PUBLIC, BDADDR_LE_RANDOM])
+def test_get_device_address_type_from_mgmt_details(address_type: int) -> None:
     """Details built by the mgmt channel carry the advert's address type."""
     device = generate_ble_device(
         "00:00:00:00:00:03",
         "Test Device",
-        make_bluez_details("00:00:00:00:00:03", "hci0", mgmt_type),
+        make_bluez_details("00:00:00:00:00:03", "hci0", address_type),
     )
-    assert _get_device_address_type(device) == expected
-    assert device.details["address_type"] == expected
+    assert _get_device_address_type(device) == address_type
