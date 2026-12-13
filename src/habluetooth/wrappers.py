@@ -9,8 +9,19 @@ import logging
 import warnings
 import weakref
 from dataclasses import dataclass
-from functools import partial
-from typing import TYPE_CHECKING, Any, Final, Literal, NoReturn, Self, overload
+from functools import partial, wraps
+from typing import (
+    TYPE_CHECKING,
+    Any,
+    Final,
+    Literal,
+    NoReturn,
+    ParamSpec,
+    Self,
+    TypeVar,
+    cast,
+    overload,
+)
 
 from bleak import BleakClient, BleakError, normalize_uuid_str
 from bleak.backends import BleakBackend
@@ -53,14 +64,8 @@ def _get_device_address_type(device: BLEDevice) -> int:
 
 
 if TYPE_CHECKING:
-    import uuid
-    from collections.abc import AsyncGenerator, Awaitable, Callable, Iterator
+    from collections.abc import AsyncGenerator, Callable, Coroutine
 
-    from bleak.args import SizedBuffer
-    from bleak.args.bluez import BlueZNotifyArgs
-    from bleak.args.corebluetooth import CBStartNotifyArgs
-    from bleak.backends.characteristic import BleakGATTCharacteristic
-    from bleak.backends.descriptor import BleakGATTDescriptor
     from bleak.backends.scanner import (
         AdvertisementData,
         AdvertisementDataCallback,
@@ -300,6 +305,29 @@ class HaBleakScannerWrapper:
                 asyncio.get_running_loop().call_soon_threadsafe(self._detection_cancel)
 
 
+_P = ParamSpec("_P")
+_R = TypeVar("_R")
+
+
+def _map_released_bus_errors(
+    func: Callable[_P, Coroutine[Any, Any, _R]],
+) -> Callable[_P, Coroutine[Any, Any, _R]]:
+    """Map a GATT call that raced the release of its BlueZ bus to BleakError."""
+
+    @wraps(func)
+    async def _wrapper(*args: _P.args, **kwargs: _P.kwargs) -> _R:
+        client = cast("HaBleakClientWrapper", args[0])
+        backend = client._backend
+        try:
+            return await func(*args, **kwargs)
+        except (AssertionError, AttributeError, EOFError) as err:
+            if (mapped := client._released_bus_error(backend, err)) is not None:
+                raise mapped from err
+            raise
+
+    return _wrapper
+
+
 class HaBleakClientWrapper(BleakClient):
     """
     Wrap the BleakClient to ensure it does not shutdown our scanner.
@@ -491,7 +519,7 @@ class HaBleakClientWrapper(BleakClient):
         # Released right away: a delay would keep the dropped connection's
         # notify sessions alive across a quick reconnect, and BlueZ would
         # deliver each notification twice. GATT calls still polling on this
-        # bus are mapped to BleakError by _released_bus_errors.
+        # bus are mapped to BleakError by _map_released_bus_errors.
         self._released_backends.add(backend)
         try:
             # With the device gone this skips the D-Bus Disconnect call and
@@ -512,93 +540,33 @@ class HaBleakClientWrapper(BleakClient):
                 exc_info=True,
             )
 
-    @contextlib.contextmanager
-    def _released_bus_errors(self) -> Iterator[None]:
+    def _released_bus_error(
+        self, backend: BaseBleakClient | None, err: BaseException
+    ) -> BleakError | None:
         """
-        Map a GATT call that raced the release of its bus to BleakError.
+        Return the BleakError for a GATT call that raced its bus release.
 
-        bleak's BlueZ GATT calls poll on InProgress and assert the bus
-        between polls; when the device drops and the bus is released under
-        them they would raise AssertionError (AttributeError under -O).
-        Only errors from a backend this wrapper released are mapped.
+        A call sleeping between bleak's InProgress polls trips its bus assert
+        (AttributeError on None under -O); one awaiting a D-Bus reply gets
+        EOFError when the bus closes. Only errors from a backend this wrapper
+        released are mapped, and an AttributeError only when it is the
+        released bus (None), so real bugs still propagate.
         """
-        backend = self._backend
-        try:
-            yield
-        except (AssertionError, AttributeError) as err:
-            if backend is not None and backend in self._released_backends:
-                msg = f"{self.__address}: device disconnected"
-                raise BleakError(msg) from err
-            raise
+        if backend is None or backend not in self._released_backends:
+            return None
+        if isinstance(err, AttributeError) and err.obj is not None:
+            return None
+        return BleakError(f"{self.__address}: device disconnected")
 
-    async def read_gatt_char(
-        self,
-        char_specifier: BleakGATTCharacteristic | int | str | uuid.UUID,
-        *,
-        use_cached: bool = False,
-        **kwargs: Any,
-    ) -> bytearray:
-        """Read a GATT characteristic."""
-        with self._released_bus_errors():
-            return await super().read_gatt_char(
-                char_specifier, use_cached=use_cached, **kwargs
-            )
-
-    async def write_gatt_char(
-        self,
-        char_specifier: BleakGATTCharacteristic | int | str | uuid.UUID,
-        data: SizedBuffer,
-        response: bool | None = None,
-    ) -> None:
-        """Write a GATT characteristic."""
-        with self._released_bus_errors():
-            await super().write_gatt_char(char_specifier, data, response)
-
-    async def read_gatt_descriptor(
-        self,
-        desc_specifier: BleakGATTDescriptor | int,
-        *,
-        use_cached: bool = False,
-        **kwargs: Any,
-    ) -> bytearray:
-        """Read a GATT descriptor."""
-        with self._released_bus_errors():
-            return await super().read_gatt_descriptor(
-                desc_specifier, use_cached=use_cached, **kwargs
-            )
-
-    async def write_gatt_descriptor(
-        self,
-        desc_specifier: BleakGATTDescriptor | int,
-        data: SizedBuffer,
-    ) -> None:
-        """Write a GATT descriptor."""
-        with self._released_bus_errors():
-            await super().write_gatt_descriptor(desc_specifier, data)
-
-    async def start_notify(
-        self,
-        char_specifier: BleakGATTCharacteristic | int | str | uuid.UUID,
-        callback: Callable[
-            [BleakGATTCharacteristic, bytearray], Awaitable[None] | None
-        ],
-        *,
-        bluez: BlueZNotifyArgs = {},  # noqa: B006
-        cb: CBStartNotifyArgs = {},  # noqa: B006
-        **kwargs: Any,
-    ) -> None:
-        """Start notifications on a GATT characteristic."""
-        with self._released_bus_errors():
-            await super().start_notify(
-                char_specifier, callback, bluez=bluez, cb=cb, **kwargs
-            )
-
-    async def stop_notify(
-        self, char_specifier: BleakGATTCharacteristic | int | str | uuid.UUID
-    ) -> None:
-        """Stop notifications on a GATT characteristic."""
-        with self._released_bus_errors():
-            await super().stop_notify(char_specifier)
+    # Map GATT calls that race the bus release above to the BleakError
+    # callers expect. Drop once bleak raises BleakError itself when its bus
+    # goes away mid-call.
+    read_gatt_char = _map_released_bus_errors(BleakClient.read_gatt_char)
+    write_gatt_char = _map_released_bus_errors(BleakClient.write_gatt_char)
+    read_gatt_descriptor = _map_released_bus_errors(BleakClient.read_gatt_descriptor)
+    write_gatt_descriptor = _map_released_bus_errors(BleakClient.write_gatt_descriptor)
+    start_notify = _map_released_bus_errors(BleakClient.start_notify)
+    stop_notify = _map_released_bus_errors(BleakClient.stop_notify)
 
     async def connect(self, **kwargs: Any) -> None:  # noqa: C901
         """Connect to the specified GATT server."""
