@@ -51,6 +51,7 @@ PY
 # constraints, which would reinstall the pinned releases over this build and
 # over anything its install upgraded (bleak, when habluetooth needs a newer one).
 "$(dirname "$0")/pin_constraints.sh" "$scratch"
-# The bluetooth integration pins a habluetooth release; without
-# --skip-pip-packages Home Assistant installs it over this build at startup.
-echo "start with: $scratch/venv/bin/hass -c $scratch/config --skip-pip-packages habluetooth > $scratch/hass.out 2>&1"
+# The bluetooth integration pins habluetooth and bleak releases; without
+# --skip-pip-packages Home Assistant installs them over this build at startup,
+# or fails the integration when the pinned constraints rule them out.
+echo "start with: $scratch/venv/bin/hass -c $scratch/config --skip-pip-packages habluetooth,bleak > $scratch/hass.out 2>&1"

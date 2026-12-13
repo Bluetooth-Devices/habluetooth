@@ -22,10 +22,11 @@ build when the behavior could be pre-existing. `$SKILL` below is this directory 
    Never put a key, hostname, IP address or MAC address of the bench in a PR, a comment or a commit.
 4. **Make sure Home Assistant runs the branch, not a release.** Four things put old code in the venv without a
    word:
-   - The `bluetooth` integration pins `habluetooth==X.Y.Z` in its manifest. When the branch's version differs,
-     Home Assistant's requirement check installs the pinned release over it at startup, every startup. Always
-     start with `hass -c <config> --skip-pip-packages habluetooth`. The flag takes a comma-separated list
-     (`habluetooth,bleak`); given twice, only the last one counts.
+   - The `bluetooth` integration pins `habluetooth==X.Y.Z` and `bleak==X.Y.Z` in its manifest. When the build's
+     versions differ, Home Assistant's requirement check installs the pinned releases over them at startup, every
+     startup, or fails the integration when a pinned constraint rules them out. Always start with
+     `hass -c <config> --skip-pip-packages habluetooth,bleak`. The flag takes a comma-separated list; given twice,
+     only the last one counts.
    - `--skip-pip-packages` does not cover other integrations' requirement installs, which happen at first start and
      whenever a device is discovered. They apply Home Assistant's `package_constraints.txt`, which pins the
      habluetooth and bleak releases, and reinstall those over the build under test in the middle of a run.
@@ -59,7 +60,7 @@ build when the behavior could be pre-existing. `$SKILL` below is this directory 
 1. **Build** Home Assistant with the branch:
    `$SKILL/scripts/setup_ha.sh <scratch> <habluetooth worktree> [ha version]`. Use a worktree at the PR head, not a
    tree another session may change.
-2. **Start** `<scratch>/venv/bin/hass -c <scratch>/config --skip-pip-packages habluetooth > <scratch>/hass.out
+2. **Start** `<scratch>/venv/bin/hass -c <scratch>/config --skip-pip-packages habluetooth,bleak > <scratch>/hass.out
 2>&1` in the background and wait for `curl -s http://127.0.0.1:8123/api/onboarding` to answer. Check the
    running build (rule 4) now, after every restart and at the end of each run.
 3. **Onboard** with `<scratch>/venv/bin/python $SKILL/scripts/hacli.py <scratch> onboard`. Every later
@@ -78,7 +79,7 @@ FLOW_ID ...`; leave the rest (other LAN devices, the local adapter).
 --reinstall-package habluetooth <main worktree>`) or from the release the `bluetooth` manifest pins when it
    predates the change (`uv pip install --python SCRATCH/venv/bin/python --no-cache --reinstall-package habluetooth
 habluetooth==X.Y.Z`; without `--reinstall-package` uv keeps the PR build when it carries the same version).
-   Pin the constraints to the control build (`pin_constraints.sh <scratch>`). Restart Home Assistant with `--skip-pip-packages habluetooth`, check the running build (rule 4) and repeat the
+   Pin the constraints to the control build (`pin_constraints.sh <scratch>`). Restart Home Assistant with `--skip-pip-packages habluetooth,bleak`, check the running build (rule 4) and repeat the
    flow. Name the control build in the report.
 8. **Clean up**: while Home Assistant still runs, delete the proxy's entry (`hacli.py SCRATCH delete ENTRY_ID`); then
    stop Home Assistant and the watchers, and tell the owner the proxy is free again.
@@ -108,7 +109,8 @@ habluetooth==X.Y.Z`; without `--reinstall-package` uv keeps the PR build when it
   and Home Assistant's package constraints pinned to what it installed.
 - `pin_constraints.sh SCRATCH [PACKAGE...]`: sets the lines in the venv's Home Assistant `package_constraints.txt`
   to the versions installed now, so integration installs cannot replace them: each PACKAGE given, or with none,
-  every pinned package whose installed version differs. The original is kept as `package_constraints.txt.orig`.
+  every package whose installed version breaks its constraint (a `==` pin or a range). Markers and extras are kept,
+  and it prints each change or `no constraints changed`. The original is kept as `package_constraints.txt.orig`.
 - `hacli.py SCRATCH onboard|entries|flows|confirm|esphome|delete|states|raw`: onboarding, config flows, entity
   states and each scanner's last raw packet, over the REST and websocket APIs.
 - `watch_company_id.py SCRATCH [--source SOURCE] ADDRESS=ENTITY_PREFIX ...`: every 5 s, decodes each device's last
