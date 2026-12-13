@@ -7,6 +7,7 @@ from typing import TYPE_CHECKING
 from unittest.mock import AsyncMock, patch
 
 import pytest
+from bluetooth_auto_recovery import AdapterRecoveryResult
 
 from habluetooth.util import (
     async_reset_adapter,
@@ -20,9 +21,9 @@ if TYPE_CHECKING:
 
 @pytest.fixture
 def mock_recover_adapter() -> Iterator[AsyncMock]:
-    """Patch habluetooth.util.recover_adapter with an AsyncMock."""
+    """Patch habluetooth.util.recover_adapter_with_result with an AsyncMock."""
     mock = AsyncMock()
-    with patch("habluetooth.util.recover_adapter", mock):
+    with patch("habluetooth.util.recover_adapter_with_result", mock):
         yield mock
 
 
@@ -30,9 +31,10 @@ def mock_recover_adapter() -> Iterator[AsyncMock]:
 async def test_async_reset_adapter_with_hci_adapter(
     mock_recover_adapter: AsyncMock,
 ) -> None:
-    """An hciN adapter delegates to bluetooth_auto_recovery.recover_adapter."""
-    mock_recover_adapter.return_value = True
-    assert await async_reset_adapter("hci3", "AA:BB:CC:DD:EE:FF", True) is True
+    """An hciN adapter delegates to bluetooth_auto_recovery."""
+    result = AdapterRecoveryResult(True, "hci4")
+    mock_recover_adapter.return_value = result
+    assert await async_reset_adapter("hci3", "AA:BB:CC:DD:EE:FF", True) is result
     mock_recover_adapter.assert_awaited_once_with(3, "AA:BB:CC:DD:EE:FF", True)
 
 
@@ -40,8 +42,10 @@ async def test_async_reset_adapter_with_hci_adapter(
 async def test_async_reset_adapter_returns_false_when_adapter_is_none(
     mock_recover_adapter: AsyncMock,
 ) -> None:
-    """No adapter → recover_adapter is not invoked, returns False."""
-    assert await async_reset_adapter(None, "AA:BB:CC:DD:EE:FF", False) is False
+    """No adapter → recovery is not invoked, reports not recovered."""
+    assert await async_reset_adapter(
+        None, "AA:BB:CC:DD:EE:FF", False
+    ) == AdapterRecoveryResult(False, None)
     mock_recover_adapter.assert_not_called()
 
 
@@ -49,10 +53,10 @@ async def test_async_reset_adapter_returns_false_when_adapter_is_none(
 async def test_async_reset_adapter_returns_false_for_non_hci_adapter(
     mock_recover_adapter: AsyncMock,
 ) -> None:
-    """A non-hci adapter (e.g. CoreBluetooth) returns False without recovery."""
-    assert (
-        await async_reset_adapter("Core Bluetooth", "AA:BB:CC:DD:EE:FF", False) is False
-    )
+    """A non-hci adapter (e.g. CoreBluetooth) is not recovered."""
+    assert await async_reset_adapter(
+        "Core Bluetooth", "AA:BB:CC:DD:EE:FF", False
+    ) == AdapterRecoveryResult(False, None)
     mock_recover_adapter.assert_not_called()
 
 
