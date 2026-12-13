@@ -13,6 +13,7 @@ import pytest
 from btsocket.btmgmt_socket import BluetoothSocketError
 
 from habluetooth.channels.bluez import (
+    CONN_PARAM_ENOMEM_WARN_INTERVAL,
     IO_CAPABILITY_NO_INPUT_NO_OUTPUT,
     MGMT_OP_ADD_ADV_PATTERNS_MONITOR,
     MGMT_OP_DISCONNECT,
@@ -1107,39 +1108,106 @@ def _load_explicit(ctl: MGMTBluetoothCtl, adapter_idx: int = 0) -> bool:
     )
 
 
+def _logged(caplog: pytest.LogCaptureFixture) -> list[tuple[int, str]]:
+    records = [(r.levelno, r.getMessage()) for r in caplog.records]
+    caplog.clear()
+    return records
+
+
 @pytest.mark.parametrize("load", [_load_fast, _load_explicit])
 def test_load_conn_params_enomem_counts_as_sent(
     event_loop: asyncio.AbstractEventLoop,
     caplog: pytest.LogCaptureFixture,
     load: Callable[..., bool],
 ) -> None:
-    """ENOMEM counts as sent; each adapter warns once, then logs at debug."""
+    """ENOMEM counts as sent; each adapter warns, then logs at debug."""
     ctl, mock_socket = _ctl_with_send_error(
         event_loop, OSError(errno.ENOMEM, "Cannot allocate memory")
     )
 
-    def _logged() -> list[tuple[int, str]]:
-        records = [(r.levelno, r.getMessage()) for r in caplog.records]
-        caplog.clear()
-        return records
-
-    with caplog.at_level(logging.DEBUG):
+    with (
+        patch("habluetooth.channels.bluez.monotonic_time_coarse", return_value=100.0),
+        caplog.at_level(logging.DEBUG),
+    ):
         assert load(ctl) is True
-        first = _logged()
+        first = _logged(caplog)
         assert load(ctl) is True
-        second = _logged()
+        second = _logged(caplog)
         assert load(ctl, 1) is True
-        other_adapter = _logged()
+        other_adapter = _logged(caplog)
 
     assert mock_socket.send.call_count == 3
     # One line per load: no traceback and no separate "Loaded" debug line.
     assert [level for level, _ in first] == [logging.WARNING]
-    assert first[0][1].startswith("hci0: Sent conn params for AA:BB:CC:DD:EE:FF")
-    assert "most likely applied" in first[0][1]
+    assert first[0][1].startswith(
+        "hci0: Sending conn params for AA:BB:CC:DD:EE:FF returned ENOMEM"
+        " (0 more since the last warning)"
+    )
+    assert "may have been rejected" in first[0][1]
     assert [level for level, _ in second] == [logging.DEBUG]
-    assert "mgmt receive queue was full" in second[0][1]
+    assert "returned ENOMEM" in second[0][1]
     assert [level for level, _ in other_adapter] == [logging.WARNING]
     assert other_adapter[0][1].startswith("hci1: ")
+
+
+def test_load_conn_params_enomem_warns_again_after_interval(
+    event_loop: asyncio.AbstractEventLoop,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """After the interval the next ENOMEM warns again with the count since."""
+    ctl, _ = _ctl_with_send_error(
+        event_loop, OSError(errno.ENOMEM, "Cannot allocate memory")
+    )
+    interval = CONN_PARAM_ENOMEM_WARN_INTERVAL
+
+    with (
+        patch("habluetooth.channels.bluez.monotonic_time_coarse") as mock_time,
+        caplog.at_level(logging.DEBUG),
+    ):
+        mock_time.return_value = 100.0
+        _load_fast(ctl)
+        mock_time.return_value = 100.0 + interval - 1
+        _load_fast(ctl)
+        _load_fast(ctl)
+        assert [level for level, _ in _logged(caplog)] == [
+            logging.WARNING,
+            logging.DEBUG,
+            logging.DEBUG,
+        ]
+        mock_time.return_value = 100.0 + interval
+        _load_fast(ctl)
+        again = _logged(caplog)
+        _load_fast(ctl)
+        after = _logged(caplog)
+
+    assert [level for level, _ in again] == [logging.WARNING]
+    assert "(2 more since the last warning)" in again[0][1]
+    assert [level for level, _ in after] == [logging.DEBUG]
+
+
+def test_load_conn_params_enomem_warns_again_after_reconnect(
+    event_loop: asyncio.AbstractEventLoop,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """Losing the mgmt socket resets the warning state."""
+    ctl, _ = _ctl_with_send_error(
+        event_loop, OSError(errno.ENOMEM, "Cannot allocate memory")
+    )
+
+    with (
+        patch("habluetooth.channels.bluez.monotonic_time_coarse", return_value=100.0),
+        caplog.at_level(logging.DEBUG),
+    ):
+        _load_fast(ctl)
+        _load_fast(ctl)
+        _logged(caplog)
+        ctl._on_connection_lost()
+        caplog.clear()
+        _load_fast(ctl)
+        after_reconnect = _logged(caplog)
+
+    assert [level for level, _ in after_reconnect] == [logging.WARNING]
+    assert "(0 more since the last warning)" in after_reconnect[0][1]
 
 
 @pytest.mark.parametrize("load", [_load_fast, _load_explicit])
