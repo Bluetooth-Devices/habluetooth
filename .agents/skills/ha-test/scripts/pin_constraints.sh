@@ -19,8 +19,10 @@ scratch=${1:?scratch dir}
 shift
 "$scratch/venv/bin/python" - "$@" <<'PY'
 import importlib.metadata as md
+import os
 import pathlib
 import sys
+import tempfile
 
 import homeassistant
 from packaging.requirements import InvalidRequirement, Requirement
@@ -28,11 +30,21 @@ from packaging.utils import canonicalize_name
 
 path = pathlib.Path(homeassistant.__file__).parent / "package_constraints.txt"
 orig = path.with_name(path.name + ".orig")
+
+
+def write(target: pathlib.Path, text: str) -> None:
+    # Atomic: an interrupted write must not leave a half file without the mark.
+    fd, tmp = tempfile.mkstemp(dir=target.parent, prefix=f".{target.name}.")
+    with os.fdopen(fd, "w") as f:
+        f.write(text)
+    os.replace(tmp, target)
+
+
 MARK = "# pinned by the ha-test skill's pin_constraints.sh"
 # Without the mark, the live file is Home Assistant's own (a new scratch venv,
 # or a reinstall of Home Assistant replaced it), so it becomes the original.
 if MARK not in path.read_text():
-    orig.write_text(path.read_text())
+    write(orig, path.read_text())
 
 
 def installed(name: str) -> str | None:
@@ -48,8 +60,11 @@ for i, line in enumerate(lines):
     text = line.split("#", 1)[0].strip()
     if not text:
         continue
-    if text.startswith("-"):  # pip options such as --index-url
-        continue
+    if text.split()[0] in ("--index-url", "--extra-index-url", "--find-links"):
+        continue  # options that cannot pin a package
+    if text.startswith("-"):
+        # -c or -r pulls in more constraints this script would not see.
+        sys.exit(f"unsupported option on constraint line {i + 1}: {line}")
     try:
         parsed[i] = Requirement(text)
     except InvalidRequirement:
@@ -91,5 +106,5 @@ if not changed:
     print("no constraints changed")
 if MARK not in lines:
     lines.append(MARK)
-path.write_text("\n".join(lines) + "\n")
+write(path, "\n".join(lines) + "\n")
 PY
