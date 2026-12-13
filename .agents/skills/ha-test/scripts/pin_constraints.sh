@@ -7,11 +7,13 @@
 # package_constraints.txt to the installer, which then reinstalls the
 # release Home Assistant pins (habluetooth, bleak, ...) over the build under
 # test. --skip-pip-packages does not cover those installs. This rewrites
-# each PACKAGE's line to the version installed now; with no PACKAGE, every
-# pinned package whose installed version differs from its pin (habluetooth
-# and whatever its install upgraded, such as bleak). The original file is
-# kept as package_constraints.txt.orig. Run it after every install into the
-# venv, including the control.
+# each PACKAGE's lines to the version installed now; with no PACKAGE, every
+# package whose installed version breaks its constraint, an == pin or a
+# range (habluetooth and whatever its install upgraded, such as bleak).
+# Markers and extras are kept. The file as Home Assistant shipped it is
+# kept as package_constraints.txt.orig, refreshed whenever Home Assistant
+# has replaced the live file. Run it after every install into the venv,
+# including the control.
 set -euo pipefail
 scratch=${1:?scratch dir}
 shift
@@ -26,7 +28,10 @@ from packaging.utils import canonicalize_name
 
 path = pathlib.Path(homeassistant.__file__).parent / "package_constraints.txt"
 orig = path.with_name(path.name + ".orig")
-if not orig.exists():
+MARK = "# pinned by the ha-test skill's pin_constraints.sh"
+# Without the mark, the live file is Home Assistant's own (a new scratch venv,
+# or a reinstall of Home Assistant replaced it), so it becomes the original.
+if MARK not in path.read_text():
     orig.write_text(path.read_text())
 
 
@@ -43,10 +48,13 @@ for i, line in enumerate(lines):
     text = line.split("#", 1)[0].strip()
     if not text:
         continue
+    if text.startswith("-"):  # pip options such as --index-url
+        continue
     try:
         parsed[i] = Requirement(text)
     except InvalidRequirement:
-        print("skipped, not a requirement:", line, file=sys.stderr)
+        # A line this script cannot read may be one it has to pin.
+        sys.exit(f"cannot parse constraint line {i + 1}: {line}")
 
 wanted = {canonicalize_name(p) for p in sys.argv[1:]}
 if not wanted:
@@ -81,5 +89,7 @@ for name in sorted(wanted):
         changed.append(name)
 if not changed:
     print("no constraints changed")
+if MARK not in lines:
+    lines.append(MARK)
 path.write_text("\n".join(lines) + "\n")
 PY
