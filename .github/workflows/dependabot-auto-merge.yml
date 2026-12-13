@@ -11,8 +11,9 @@ name: Dependabot auto-merge
 # dependabot/fetch-metadata needs a pull_request payload, which workflow_run
 # does not have, so the update type is read from the `updated-dependencies`
 # block Dependabot writes into its commit message (the same data that action
-# parses). The head commit must be authored by Dependabot, so a human commit
-# pushed to the branch is never auto-merged.
+# parses). The head commit must be authored by Dependabot and committed by
+# GitHub with a verified signature, so a human commit pushed to the branch, or
+# a Dependabot commit a human amended, is never auto-merged.
 #
 # GITHUB_TOKEN on purpose: Dependabot secrets reach every workflow a
 # Dependabot PR triggers, including CI that installs the bumped package, so
@@ -52,9 +53,14 @@ jobs:
           fi
 
           pr_author="$(gh pr view "$pr" --json author --jq .author.login)"
-          commit_author="$(gh api "repos/$GH_REPO/commits/$HEAD_SHA" --jq '.author.login // empty')"
-          if [ "$pr_author" != "app/dependabot" ] || [ "$commit_author" != "dependabot[bot]" ]; then
-            echo "PR #$pr ($pr_author) or head commit ($commit_author) is not from Dependabot"
+          # Dependabot's own commits are committed by GitHub (web-flow) with a
+          # verified signature; an amend or rebase by a person keeps the author
+          # and message but changes the committer, so require all three.
+          read -r commit_author committer verified < <(gh api "repos/$GH_REPO/commits/$HEAD_SHA" \
+            --jq '[.author.login // "-", .committer.login // "-", .commit.verification.verified] | @tsv')
+          if [ "$pr_author" != "app/dependabot" ] || [ "$commit_author" != "dependabot[bot]" ] \
+            || [ "$committer" != "web-flow" ] || [ "$verified" != "true" ]; then
+            echo "PR #$pr ($pr_author) or head commit (author $commit_author, committer $committer, verified $verified) is not from Dependabot"
             exit 0
           fi
 
