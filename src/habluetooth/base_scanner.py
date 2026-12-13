@@ -799,6 +799,9 @@ class BaseHaScanner:
                 fresh_uuids.update(service_uuids)
                 fresh_service_data.update(service_data)
                 fresh_manufacturer_data.update(manufacturer_data)
+                if len(fresh_manufacturer_data) > MAX_MERGED_MANUFACTURER_IDS:
+                    # IDs the merge cap evicted no longer need tracking.
+                    fresh_manufacturer_data.intersection_update(info.manufacturer_data)
 
         info.address = address
         info.rssi = rssi

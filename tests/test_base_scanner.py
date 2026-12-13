@@ -1863,6 +1863,26 @@ async def test_rotation_drops_keys_a_raw_device_stopped_sending() -> None:
 
 @pytest.mark.usefixtures("enable_bluetooth")
 @pytest.mark.asyncio
+async def test_fresh_manufacturer_ids_stay_within_the_merge_cap() -> None:
+    """IDs the merge cap evicted are not kept in the fresh-key tracking."""
+    with _registered_scanner() as scanner:
+        _send(scanner, _CORRUPT_PACKET)
+        _send(scanner, _CLEAN_PACKET)
+        _rotate(scanner)
+        assert _ROTATING_ADDRESS in scanner._fresh_advertisement_data
+        for company_id in range(0x100, 0x100 + 10 * MAX_MERGED_MANUFACTURER_IDS):
+            _send(scanner, _raw_packet(manufacturer_data={company_id: b"\x01"}))
+        fresh_manufacturer_data = scanner._fresh_advertisement_data[_ROTATING_ADDRESS][
+            2
+        ]
+        merged = scanner._previous_service_info[_ROTATING_ADDRESS].manufacturer_data
+        assert len(merged) == MAX_MERGED_MANUFACTURER_IDS
+        assert len(fresh_manufacturer_data) <= MAX_MERGED_MANUFACTURER_IDS
+        assert fresh_manufacturer_data <= merged.keys()
+
+
+@pytest.mark.usefixtures("enable_bluetooth")
+@pytest.mark.asyncio
 async def test_rotation_keeps_keys_sent_in_every_interval() -> None:
     """A device that spreads its keys over several packets keeps all of them."""
     first = _raw_packet((0xFFF0,), {0xFE95: b"\x01"})
