@@ -12,7 +12,7 @@ import sys
 import tempfile
 from contextlib import AsyncExitStack
 from typing import TYPE_CHECKING, Any
-from unittest.mock import ANY, Mock, patch
+from unittest.mock import ANY, AsyncMock, Mock, patch
 
 import pytest
 from btsocket.btmgmt_socket import BluetoothSocketError
@@ -1298,6 +1298,45 @@ async def test_reconnect_task() -> None:
             await task
 
         assert establish_count >= 2
+
+
+@pytest.mark.asyncio
+async def test_reconnect_task_logs_first_failure_and_recovery(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """Test a failing reconnect warns once, retries at debug, then logs recovery."""
+    caplog.set_level(logging.DEBUG)
+    ctl = MGMTBluetoothCtl(5.0, {})
+    reconnected = asyncio.Event()
+    attempts = 0
+
+    async def mock_establish_connection() -> None:
+        nonlocal attempts
+        attempts += 1
+        if attempts <= 3:
+            msg = "No such device"
+            raise BluetoothSocketError(msg)
+        ctl._on_connection_lost_future = asyncio.get_running_loop().create_future()
+        reconnected.set()
+
+    with (
+        patch.object(
+            ctl, "_establish_connection", side_effect=mock_establish_connection
+        ),
+        patch("habluetooth.channels.bluez.asyncio.sleep", AsyncMock()),
+    ):
+        task = asyncio.create_task(ctl.reconnect_task())
+        await asyncio.wait_for(reconnected.wait(), 1)
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+
+    warnings = [r for r in caplog.records if r.levelno == logging.WARNING]
+    assert [r.getMessage() for r in warnings] == [
+        "Bluetooth management socket reconnect failed, retrying: No such device"
+    ]
+    assert "reconnect attempt 3 failed" in caplog.text
+    assert "reconnected after 3 failed attempts" in caplog.text
 
 
 @pytest.mark.asyncio

@@ -725,6 +725,7 @@ class MGMTBluetoothCtl:
 
     async def reconnect_task(self) -> None:
         """Monitor the connection and reconnect if needed."""
+        failures = 0
         while not self._shutting_down:
             if self._on_connection_lost_future:
                 await self._on_connection_lost_future
@@ -733,12 +734,29 @@ class MGMTBluetoothCtl:
             _LOGGER.debug("Reconnecting to Bluetooth management socket")
             try:
                 await self._establish_connection()
-            except CONNECTION_ERRORS:
-                _LOGGER.debug(
-                    "Bluetooth management socket connection failed", exc_info=True
-                )
-                # Try to reconnect after a short delay
+            except CONNECTION_ERRORS as ex:
+                failures += 1
+                # The first failure is visible so a dead side channel shows up
+                # in normal logs; the retries every second stay at debug.
+                if failures == 1:
+                    _LOGGER.warning(
+                        "Bluetooth management socket reconnect failed, retrying: %s",
+                        ex,
+                    )
+                else:
+                    _LOGGER.debug(
+                        "Bluetooth management socket reconnect attempt %d failed",
+                        failures,
+                        exc_info=True,
+                    )
                 await asyncio.sleep(1)
+                continue
+            if failures:
+                _LOGGER.info(
+                    "Bluetooth management socket reconnected after %d failed attempts",
+                    failures,
+                )
+                failures = 0
 
     async def _establish_connection(self) -> None:
         """Open the Bluetooth management socket and start reading from it."""
