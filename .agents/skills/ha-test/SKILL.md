@@ -29,9 +29,9 @@ build when the behavior could be pre-existing. `$SKILL` below is this directory 
    - `--skip-pip-packages` does not cover other integrations' requirement installs, which happen at first start and
      whenever a device is discovered. They apply Home Assistant's `package_constraints.txt`, which pins the
      habluetooth and bleak releases, and reinstall those over the build under test in the middle of a run.
-     `setup_ha.sh` pins habluetooth's constraint to the build it installed; after every other install into the
-     venv (the control build, a different bleak), run `$SKILL/scripts/pin_constraints.sh <scratch> habluetooth
-[bleak ...]` before starting Home Assistant.
+     `setup_ha.sh` pins the constraints to what it installed (habluetooth, and bleak when the build needs a newer
+     one); after every other install into the venv (the control build, a different bleak), run
+     `$SKILL/scripts/pin_constraints.sh <scratch>` again before starting Home Assistant.
    - uv caches the wheel it built from a local directory, keyed by the version, so a reinstall of a newer commit
      with the same version installs the old build. `setup_ha.sh` installs with `--no-cache` and deletes the tree's
      `build/` directory first, which setuptools also reuses.
@@ -78,8 +78,7 @@ FLOW_ID ...`; leave the rest (other LAN devices, the local adapter).
 --reinstall-package habluetooth <main worktree>`) or from the release the `bluetooth` manifest pins when it
    predates the change (`uv pip install --python SCRATCH/venv/bin/python --no-cache --reinstall-package habluetooth
 habluetooth==X.Y.Z`; without `--reinstall-package` uv keeps the PR build when it carries the same version).
-   Pin the constraints to the control build (`pin_constraints.sh <scratch> habluetooth`, plus any other package
-   you changed). Restart Home Assistant with `--skip-pip-packages habluetooth`, check the running build (rule 4) and repeat the
+   Pin the constraints to the control build (`pin_constraints.sh <scratch>`). Restart Home Assistant with `--skip-pip-packages habluetooth`, check the running build (rule 4) and repeat the
    flow. Name the control build in the report.
 8. **Clean up**: while Home Assistant still runs, delete the proxy's entry (`hacli.py SCRATCH delete ENTRY_ID`); then
    stop Home Assistant and the watchers, and tell the owner the proxy is free again.
@@ -106,10 +105,10 @@ habluetooth==X.Y.Z`; without `--reinstall-package` uv keeps the PR build when it
 ## Scripts in `$SKILL/scripts`
 
 - `setup_ha.sh SCRATCH TREE [VERSION]`: venv with Home Assistant, habluetooth from TREE compiled, minimal config,
-  and habluetooth's package constraint pinned to that build.
-- `pin_constraints.sh SCRATCH PACKAGE...`: sets each package's line in the venv's Home Assistant
-  `package_constraints.txt` to the version installed now, so integration installs cannot replace it. The original
-  is kept as `package_constraints.txt.orig`.
+  and Home Assistant's package constraints pinned to what it installed.
+- `pin_constraints.sh SCRATCH [PACKAGE...]`: sets the lines in the venv's Home Assistant `package_constraints.txt`
+  to the versions installed now, so integration installs cannot replace them: each PACKAGE given, or with none,
+  every pinned package whose installed version differs. The original is kept as `package_constraints.txt.orig`.
 - `hacli.py SCRATCH onboard|entries|flows|confirm|esphome|delete|states|raw`: onboarding, config flows, entity
   states and each scanner's last raw packet, over the REST and websocket APIs.
 - `watch_company_id.py SCRATCH [--source SOURCE] ADDRESS=ENTITY_PREFIX ...`: every 5 s, decodes each device's last
