@@ -67,6 +67,7 @@ class MockHaScanner(HaScanner):
         self.connectable = True
         # Mock the method that will be called
         self._async_on_raw_advertisement: Any = Mock()
+        self._async_on_discovering: Any = Mock()
 
 
 @pytest.fixture
@@ -158,8 +159,11 @@ def test_connection_lost_no_exception(
     assert "Bluetooth management socket connection closed" in caplog.text
 
 
+@pytest.mark.parametrize("address_type", [BDADDR_LE_PUBLIC, BDADDR_LE_RANDOM])
 def test_data_received_device_found(
-    event_loop: asyncio.AbstractEventLoop, mock_scanner: MockHaScanner
+    event_loop: asyncio.AbstractEventLoop,
+    mock_scanner: MockHaScanner,
+    address_type: int,
 ) -> None:
     """Test data_received handles DEVICE_FOUND event."""
     future = event_loop.create_future()
@@ -184,7 +188,7 @@ def test_data_received_device_found(
     header += param_len.to_bytes(2, "little")
 
     params = b"\xaa\xbb\xcc\xdd\xee\xff"  # address (reversed)
-    params += b"\x01"  # address_type
+    params += bytes((address_type,))
     params += b"\xc8"  # rssi = -56 (200 - 256)
     params += b"\x00\x00\x00\x00"  # flags
     params += len(ad_data).to_bytes(2, "little")  # ad_data_len
@@ -197,7 +201,7 @@ def test_data_received_device_found(
         expected_address,
         -56,
         ad_data,
-        make_bluez_details(expected_address, "hci0"),
+        make_bluez_details(expected_address, "hci0", address_type),
         ANY,
     )
 
@@ -291,7 +295,7 @@ def test_data_received_adv_monitor_device_found(
         expected_address,
         100,
         ad_data,
-        make_bluez_details(expected_address, "hci0"),
+        make_bluez_details(expected_address, "hci0", BDADDR_LE_RANDOM),
         ANY,
     )
 
@@ -571,7 +575,7 @@ def test_data_received_partial_then_multiple_events(
         second_address,
         100,
         ad_data2,
-        make_bluez_details(second_address, "hci0"),
+        make_bluez_details(second_address, "hci0", BDADDR_LE_RANDOM),
         ANY,
     )
 
@@ -1979,6 +1983,15 @@ async def test_stop_discovery_busy_is_not_success() -> None:
 
 
 @pytest.mark.asyncio
+async def test_stop_discovery_rejected_means_already_stopped() -> None:
+    """REJECTED on stop means the kernel window already ended: stopped."""
+    mgmt_ctl, mock_protocol = _mgmt_ctl_with_mock_protocol()
+    mock_protocol.command_response = _stub_command_response(0x0B)
+
+    assert await mgmt_ctl.stop_discovery(0) is True
+
+
+@pytest.mark.asyncio
 async def test_discovery_command_timeout() -> None:
     """A command whose response never arrives times out and reports failure."""
     mgmt_ctl, mock_protocol = _mgmt_ctl_with_mock_protocol()
@@ -2178,11 +2191,25 @@ def test_bytes_mac_to_str() -> None:
     assert bytes_mac_to_str(b"\xff\xee\xdd\xcc\xbb\xaa") == "AA:BB:CC:DD:EE:FF"
 
 
-def test_make_bluez_details() -> None:
-    """Test make_bluez_details."""
-    assert make_bluez_details("AA:BB:CC:DD:EE:FF", "hci0") == {
+@pytest.mark.parametrize(
+    ("address_type", "expected_type", "expected_prop"),
+    [
+        (None, BDADDR_LE_PUBLIC, "public"),
+        (BDADDR_LE_PUBLIC, BDADDR_LE_PUBLIC, "public"),
+        (BDADDR_LE_RANDOM, BDADDR_LE_RANDOM, "random"),
+        # BR/EDR never comes from LE discovery; treat it as LE public.
+        (0x00, BDADDR_LE_PUBLIC, "public"),
+    ],
+)
+def test_make_bluez_details(
+    address_type: int | None, expected_type: int, expected_prop: str
+) -> None:
+    """Test make_bluez_details carries the LE address type."""
+    args = () if address_type is None else (address_type,)
+    assert make_bluez_details("AA:BB:CC:DD:EE:FF", "hci0", *args) == {
         "path": "/org/bluez/hci0/dev_AA_BB_CC_DD_EE_FF",
-        "props": {"Adapter": "/org/bluez/hci0"},
+        "address_type": expected_type,
+        "props": {"Adapter": "/org/bluez/hci0", "AddressType": expected_prop},
     }
 
 
@@ -2721,3 +2748,29 @@ async def test_user_reply_rejects_out_of_range_passkey() -> None:
         is False
     )
     mock_protocol._write_to_socket.assert_not_called()
+
+
+@pytest.mark.parametrize(("flag", "expected"), [(b"\x00", False), (b"\x01", True)])
+def test_data_received_discovering_event(
+    event_loop: asyncio.AbstractEventLoop,
+    mock_scanner: MockHaScanner,
+    flag: bytes,
+    expected: bool,
+) -> None:
+    """MGMT_EV_DISCOVERING reaches the scanner of its controller."""
+    other = MockHaScanner()
+    protocol = BluetoothMGMTProtocol(
+        event_loop.create_future(),
+        {0: mock_scanner, 1: other},
+        Mock(),
+        Mock(return_value=False),
+        Mock(),
+        {},
+    )
+    # address type LE (0x06), then the discovering flag; then a frame for an
+    # unknown controller and a truncated one, both ignored.
+    protocol.data_received(b"\x13\x00\x00\x00\x02\x00\x06" + flag)
+    protocol.data_received(b"\x13\x00\x05\x00\x02\x00\x06" + flag)
+    protocol.data_received(b"\x13\x00\x00\x00\x01\x00\x06")
+    mock_scanner._async_on_discovering.assert_called_once_with(expected)
+    other._async_on_discovering.assert_not_called()

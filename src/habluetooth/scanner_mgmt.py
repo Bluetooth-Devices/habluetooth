@@ -124,6 +124,9 @@ class HaScannerMgmt(BaseHaScanner):
         # the restart would run after the stop and resurrect discovery, so the
         # restart consults it before re-issuing the command.
         self._started = False
+        # Discovery resumes queued but not yet running: until they start the
+        # next window, an ended window leaves the adapter not scanning.
+        self._resumes_pending = 0
         self._monitor_handle: int | None = None
         self._connections: set[str] = set()
         self._background_tasks: set[asyncio.Task[Any]] = set()
@@ -147,6 +150,8 @@ class HaScannerMgmt(BaseHaScanner):
         # teardown; the done callback drops each task from the set.
         for task in self._background_tasks:
             task.cancel()
+        # A resume cancelled before it got the lock never counted itself down.
+        self._resumes_pending = 0
 
     async def async_start(self) -> None:
         """Start mgmt discovery for this adapter."""
@@ -174,7 +179,11 @@ class HaScannerMgmt(BaseHaScanner):
         # Use the setter so mode-change subscribers are notified, matching
         # HaScanner.
         self.set_current_mode(mode)
-        self.scanning = True
+        # A window that ended during this start leaves discovery off until the
+        # queued resume starts the next one.
+        self.scanning = (
+            mode is not BluetoothScanningMode.ACTIVE or not self._resumes_pending
+        )
         self._started = True
         self._async_setup_scanner_watchdog()
         self._on_start_success()
@@ -210,6 +219,49 @@ class HaScannerMgmt(BaseHaScanner):
                 )
         elif not await mgmt.stop_discovery(idx):
             _LOGGER.warning("%s: failed to stop mgmt discovery", self.name)
+
+    def _async_on_discovering(self, discovering: bool) -> None:
+        """
+        Start the next discovery window when the kernel ends one.
+
+        mgmt Start Discovery runs a single LE window (about 10 s), then the
+        kernel stops discovery and sends MGMT_EV_DISCOVERING. bluetoothd starts
+        discovery again at that point; without this, active scanning stayed
+        off until the watchdog restarted it about two minutes later.
+        """
+        if discovering:
+            return
+        active = self._started and self.current_mode is BluetoothScanningMode.ACTIVE
+        if active:
+            self.scanning = False
+        if active or self._start_stop_lock.locked():
+            # The lock orders the resume after any start, stop or restart in
+            # flight, and it checks the state once it holds the lock.
+            self._resumes_pending += 1
+            self._create_background_task(self._async_resume_discovery())
+
+    async def _async_resume_discovery(self) -> None:
+        """Start discovery again under the start/stop lock."""
+        async with self._start_stop_lock:
+            self._resumes_pending -= 1
+            if (
+                not self._started
+                or self.current_mode is not BluetoothScanningMode.ACTIVE
+            ):
+                return
+            idx = self.adapter_idx
+            mgmt = get_manager().get_bluez_mgmt_ctl()
+            # start_discovery counts BUSY (discovery already running) as
+            # started, so a resume after a start in flight is harmless.
+            if idx is None or mgmt is None or not await mgmt.start_discovery(idx):
+                _LOGGER.debug(
+                    "%s: failed to start the next discovery window", self.name
+                )
+                self.scanning = False
+                return
+            # A connection in progress keeps scanning paused (see connecting()),
+            # and a window that ended during this start waits for its resume.
+            self.scanning = not self._connecting and not self._resumes_pending
 
     def _async_scanner_watchdog(self) -> None:
         """Restart discovery if the adapter has gone quiet."""

@@ -23,6 +23,7 @@ from bleak_retry_connector import Allocations
 
 from habluetooth import HaBluetoothConnector
 from habluetooth import get_manager as _get_manager
+from habluetooth.channels.bluez import make_bluez_details
 from habluetooth.const import (
     BDADDR_LE_PUBLIC,
     BDADDR_LE_RANDOM,
@@ -4088,3 +4089,14 @@ async def test_bluez_gatt_call_on_connected_device_succeeds(
 
     cancel_hci0()
     cancel_hci1()
+
+
+@pytest.mark.parametrize("address_type", [BDADDR_LE_PUBLIC, BDADDR_LE_RANDOM])
+def test_get_device_address_type_from_mgmt_details(address_type: int) -> None:
+    """Details built by the mgmt channel carry the advert's address type."""
+    device = generate_ble_device(
+        "00:00:00:00:00:03",
+        "Test Device",
+        make_bluez_details("00:00:00:00:00:03", "hci0", address_type),
+    )
+    assert _get_device_address_type(device) == address_type
