@@ -291,7 +291,7 @@ def test_data_received_adv_monitor_device_found(
         expected_address,
         100,
         ad_data,
-        make_bluez_details(expected_address, "hci0"),
+        make_bluez_details(expected_address, "hci0", BDADDR_LE_RANDOM),
         ANY,
     )
 
@@ -571,7 +571,7 @@ def test_data_received_partial_then_multiple_events(
         second_address,
         100,
         ad_data2,
-        make_bluez_details(second_address, "hci0"),
+        make_bluez_details(second_address, "hci0", BDADDR_LE_RANDOM),
         ANY,
     )
 
@@ -2178,12 +2178,57 @@ def test_bytes_mac_to_str() -> None:
     assert bytes_mac_to_str(b"\xff\xee\xdd\xcc\xbb\xaa") == "AA:BB:CC:DD:EE:FF"
 
 
-def test_make_bluez_details() -> None:
-    """Test make_bluez_details."""
-    assert make_bluez_details("AA:BB:CC:DD:EE:FF", "hci0") == {
+@pytest.mark.parametrize(
+    ("address_type", "expected_type", "expected_prop"),
+    [
+        (None, BDADDR_LE_PUBLIC, "public"),
+        (BDADDR_LE_PUBLIC, BDADDR_LE_PUBLIC, "public"),
+        (BDADDR_LE_RANDOM, BDADDR_LE_RANDOM, "random"),
+        # BR/EDR never comes from LE discovery; treat it as LE public.
+        (0x00, BDADDR_LE_PUBLIC, "public"),
+    ],
+)
+def test_make_bluez_details(
+    address_type: int | None, expected_type: int, expected_prop: str
+) -> None:
+    """Test make_bluez_details carries the LE address type."""
+    args = () if address_type is None else (address_type,)
+    assert make_bluez_details("AA:BB:CC:DD:EE:FF", "hci0", *args) == {
         "path": "/org/bluez/hci0/dev_AA_BB_CC_DD_EE_FF",
-        "props": {"Adapter": "/org/bluez/hci0"},
+        "address_type": expected_type,
+        "props": {"Adapter": "/org/bluez/hci0", "AddressType": expected_prop},
     }
+
+
+@pytest.mark.parametrize(
+    ("type_byte", "expected_type"),
+    [(b"\x01", BDADDR_LE_PUBLIC), (b"\x02", BDADDR_LE_RANDOM)],
+)
+def test_data_received_device_found_carries_address_type(
+    event_loop: asyncio.AbstractEventLoop,
+    mock_scanner: MockHaScanner,
+    type_byte: bytes,
+    expected_type: int,
+) -> None:
+    """DEVICE_FOUND passes the advert's address type to the scanner details."""
+    protocol = BluetoothMGMTProtocol(
+        event_loop.create_future(),
+        {0: mock_scanner},
+        Mock(),
+        Mock(return_value=False),
+        Mock(),
+        {},
+    )
+    ad_data = b"\x02\x01\x06"
+    params = b"\xaa\xbb\xcc\xdd\xee\xff" + type_byte + b"\xc4"
+    params += b"\x00\x00\x00\x00" + len(ad_data).to_bytes(2, "little") + ad_data
+    frame = b"\x12\x00\x00\x00" + len(params).to_bytes(2, "little") + params
+    protocol.data_received(frame)
+    details = mock_scanner._async_on_raw_advertisement.call_args[0][3]
+    assert details["address_type"] == expected_type
+    assert details["props"]["AddressType"] == (
+        "random" if expected_type == BDADDR_LE_RANDOM else "public"
+    )
 
 
 # -- pairing / disconnect commands ----------------------------------------
