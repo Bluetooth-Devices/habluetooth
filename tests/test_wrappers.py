@@ -3651,3 +3651,102 @@ async def test_bluez_disconnect_keeps_newer_disconnecting_backend(
 
     cancel_hci0()
     cancel_hci1()
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("two_adapters", "enable_bluetooth", "install_bleak_catcher")
+async def test_bluez_unexpected_release_error_is_logged_at_warning(
+    mock_bluez_client: type[FakeBlueZClient],
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """An unexpected error while releasing the bus is logged at warning."""
+    _, cancel_hci0, cancel_hci1 = _generate_scanners_with_fake_devices()
+    await _connect_bluez_wrapper()
+    (backend,) = mock_bluez_client.instances
+    backend.release_error = RuntimeError("boom")
+
+    with caplog.at_level(logging.DEBUG, logger="habluetooth.wrappers"):
+        backend.drop()
+        await asyncio.sleep(0)
+    records = [
+        r for r in caplog.records if "error releasing the D-Bus connection" in r.message
+    ]
+    assert len(records) == 1
+    assert records[0].levelno == logging.WARNING
+    assert records[0].exc_info is not None
+
+    cancel_hci0()
+    cancel_hci1()
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("two_adapters", "enable_bluetooth", "install_bleak_catcher")
+async def test_bluez_callback_during_connect_retry_does_not_release(
+    mock_bluez_client: type[FakeBlueZClient],
+) -> None:
+    """
+    A drop reported while connect() is still running does not release the bus.
+
+    bleak fires the disconnected callback during its le-connection-abort-by-local
+    retry, which reuses the same backend and its next D-Bus connection.
+    """
+    _, cancel_hci0, cancel_hci1 = _generate_scanners_with_fake_devices()
+    disconnected: list[bleak.BleakClient] = []
+
+    async def _connect_with_retry(
+        self: FakeBlueZClient, *args: Any, **kwargs: Any
+    ) -> None:
+        self.bus_open = True
+        self._connected = True
+        self.drop()  # le-connection-abort-by-local: BlueZ reports the drop
+        await asyncio.sleep(0)  # let any scheduled release run mid-connect
+        self.bus_open = True  # the retry's new bus
+        self._connected = True
+
+    with patch.object(mock_bluez_client, "connect", _connect_with_retry):
+        client = await _connect_bluez_wrapper(disconnected.append)
+    (backend,) = mock_bluez_client.instances
+
+    # The consumer still hears about the drop, as before.
+    assert disconnected == [client]
+    retry_bus_open = backend.bus_open
+    assert backend.disconnect_calls == 0
+    assert retry_bus_open
+
+    # Once connected, a real drop releases the bus.
+    backend.drop()
+    await asyncio.sleep(0)
+    assert disconnected == [client, client]
+    assert backend.disconnect_calls == 1
+    assert not backend.bus_open
+
+    cancel_hci0()
+    cancel_hci1()
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("two_adapters", "enable_bluetooth", "install_bleak_catcher")
+async def test_bluez_set_disconnected_callback_keeps_release(
+    mock_bluez_client: type[FakeBlueZClient],
+) -> None:
+    """Replacing the callback on a connected client keeps the bus release armed."""
+    _, cancel_hci0, cancel_hci1 = _generate_scanners_with_fake_devices()
+    client = await _connect_bluez_wrapper()
+    (backend,) = mock_bluez_client.instances
+    disconnected: list[bleak.BleakClient] = []
+
+    client.set_disconnected_callback(disconnected.append)
+    backend.drop()
+    await asyncio.sleep(0)
+    assert disconnected == [client]
+    assert not backend.bus_open
+
+    # On the dropped backend a new callback no longer arms a release.
+    client.set_disconnected_callback(disconnected.append)
+    backend.drop()
+    await asyncio.sleep(0)
+    assert disconnected == [client, client]
+    assert backend.disconnect_calls == 1
+
+    cancel_hci0()
+    cancel_hci1()
