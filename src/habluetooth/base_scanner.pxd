@@ -21,6 +21,17 @@ cdef bint _is_newest_tail(dict prev, dict new)
 @cython.locals(merged=dict)
 cdef dict _merge_manufacturer_data(dict prev, dict new)
 
+cdef class _SeenKeys:
+
+    cdef public set service_uuids
+    cdef public set service_data
+    cdef public set manufacturer_data
+    cdef public bint carried
+
+    cdef void add(self, list service_uuids, dict service_data, dict manufacturer_data)
+
+    cdef bint covers(self, BluetoothServiceInfoBleak info)
+
 cdef class BaseHaScanner:
 
     cdef public str adapter
@@ -119,10 +130,8 @@ cdef class BaseHaScanner:
         super_value=bytes,
         info=BluetoothServiceInfoBleak,
         prev_info=BluetoothServiceInfoBleak,
-        fresh=tuple,
-        fresh_uuids=set,
-        fresh_service_data=set,
-        fresh_manufacturer_data=set
+        seen=_SeenKeys,
+        parsed=tuple
     )
     cdef void _async_on_advertisement_internal(
         self,
@@ -156,13 +165,7 @@ cdef class BaseHaScanner:
 
     @cython.locals(
         fresh_advertisement_data=dict,
-        fresh=tuple,
-        fresh_uuids=set,
-        fresh_service_data=set,
-        fresh_manufacturer_data=set,
-        service_uuids=list,
-        service_data=dict,
-        manufacturer_data=dict,
+        seen=_SeenKeys,
         parsed=tuple,
         prev_info=BluetoothServiceInfoBleak
     )

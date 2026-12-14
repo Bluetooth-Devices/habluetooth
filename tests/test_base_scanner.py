@@ -28,6 +28,7 @@ from habluetooth import (
     get_manager,
     set_manager,
 )
+from habluetooth.base_scanner import _SeenKeys
 from habluetooth.const import (
     CONNECTABLE_FALLBACK_MAXIMUM_STALE_ADVERTISEMENT_SECONDS,
     FALLBACK_MAXIMUM_STALE_ADVERTISEMENT_SECONDS,
@@ -1821,6 +1822,9 @@ def _merged_keys(scanner: FakeScanner) -> tuple[set[str], set[str], set[int]]:
 
 def _rotate(scanner: FakeScanner) -> None:
     """Run the periodic sweep as if a rotation interval had passed."""
+    # Every packet so far came before this rotation, even within one clock tick.
+    for info in scanner._previous_service_info.values():
+        info.time -= 1
     scanner._last_merge_rotation -= MERGED_ADVERTISEMENT_DATA_ROTATE_SECONDS
     scanner._async_expire_devices()
 
@@ -1856,9 +1860,12 @@ async def test_rotation_drops_keys_a_raw_device_stopped_sending() -> None:
         _rotate(scanner)
         assert _merged_keys(scanner) == _CLEAN_KEYS
         # Still tracked, with nothing seen yet in the new interval.
-        assert scanner._fresh_advertisement_data == {
-            _ROTATING_ADDRESS: (set(), set(), set())
-        }
+        seen = scanner._fresh_advertisement_data[_ROTATING_ADDRESS]
+        assert (seen.service_uuids, seen.service_data, seen.manufacturer_data) == (
+            set(),
+            set(),
+            set(),
+        )
         # The raw bytes still match, so the next packet takes the fast path.
         info = scanner._previous_service_info[_ROTATING_ADDRESS]
         _send(scanner, _CLEAN_PACKET)
@@ -1903,6 +1910,33 @@ async def test_rotation_drops_a_corrupt_last_packet_after_one_more_rotation() ->
 
 @pytest.mark.usefixtures("enable_bluetooth")
 @pytest.mark.asyncio
+async def test_rotation_keeps_a_packet_that_only_repeated_since_the_last_one() -> None:
+    """A packet that spans a rotation and only repeats still counts as seen."""
+    other_packet = _raw_packet((0xFFF1,), manufacturer_data={0x0B: b"\x01"})
+    with _registered_scanner() as scanner:
+        _send(scanner, _CORRUPT_PACKET)
+        _send(scanner, other_packet)
+        _send(scanner, _CLEAN_PACKET)
+        _rotate(scanner)
+        assert _ROTATING_ADDRESS in scanner._fresh_advertisement_data
+        _send(scanner, other_packet)
+        _send(scanner, _CLEAN_PACKET)
+        _rotate(scanner)
+        # The clean packet spans the rotation and then only repeats, through
+        # the unchanged-raw shortcut, until the other packet comes in.
+        for _ in range(3):
+            _send(scanner, _CLEAN_PACKET)
+        _send(scanner, other_packet)
+        _rotate(scanner)
+        assert _merged_keys(scanner) == (
+            {_uuid16(0xFFF0), _uuid16(0xFFF1)},
+            set(),
+            {0x0A, 0x0B},
+        )
+
+
+@pytest.mark.usefixtures("enable_bluetooth")
+@pytest.mark.asyncio
 async def test_fresh_manufacturer_ids_stay_within_the_merge_cap() -> None:
     """IDs the merge cap evicted are not kept in the fresh-key tracking."""
     with _registered_scanner() as scanner:
@@ -1912,9 +1946,9 @@ async def test_fresh_manufacturer_ids_stay_within_the_merge_cap() -> None:
         assert _ROTATING_ADDRESS in scanner._fresh_advertisement_data
         for company_id in range(0x100, 0x100 + 10 * MAX_MERGED_MANUFACTURER_IDS):
             _send(scanner, _raw_packet(manufacturer_data={company_id: b"\x01"}))
-        fresh_manufacturer_data = scanner._fresh_advertisement_data[_ROTATING_ADDRESS][
-            2
-        ]
+        fresh_manufacturer_data = scanner._fresh_advertisement_data[
+            _ROTATING_ADDRESS
+        ].manufacturer_data
         merged = scanner._previous_service_info[_ROTATING_ADDRESS].manufacturer_data
         assert len(merged) == MAX_MERGED_MANUFACTURER_IDS
         assert len(fresh_manufacturer_data) <= MAX_MERGED_MANUFACTURER_IDS
@@ -2004,7 +2038,7 @@ async def test_rotation_drops_restored_junk(
         saved_raw,
     )
     with _registered_scanner() as scanner:
-        scanner._fresh_advertisement_data["AA:BB:CC:DD:EE:FF"] = (set(), set(), set())
+        scanner._fresh_advertisement_data["AA:BB:CC:DD:EE:FF"] = _SeenKeys()
         scanner.restore_discovered_devices(history)
         # Restoring replaces the records, so their tracking goes too.
         assert scanner._fresh_advertisement_data == {}
