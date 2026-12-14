@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import logging
 from typing import TYPE_CHECKING
 from unittest.mock import patch
 
@@ -604,13 +605,15 @@ async def _drain_background(scanner: HaScannerMgmt) -> None:
 
 
 async def test_discovery_restarts_when_the_kernel_window_ends(
-    use_mgmt: FakeMgmt,
+    use_mgmt: FakeMgmt, caplog: pytest.LogCaptureFixture
 ) -> None:
     """Active discovery starts the next window when the kernel ends one."""
     scanner = _scanner(BluetoothScanningMode.ACTIVE)
     scanner.async_setup()
     await scanner.async_start()
-    scanner._async_on_discovering(True)
+    with caplog.at_level(logging.DEBUG, logger="habluetooth.scanner_mgmt"):
+        scanner._async_on_discovering(True)
+    assert "kernel discovering=True" in caplog.text
     await _drain_background(scanner)
     assert use_mgmt.started == [_ADAPTER_IDX]
     for _ in range(3):
