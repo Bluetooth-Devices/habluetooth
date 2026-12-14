@@ -764,8 +764,9 @@ class BaseHaScanner:
                 info.device.name = local_name
                 info.name = local_name or address
 
-            # The merges are inlined here, so a packet without a field costs
-            # no call; the rotation uses the helpers.
+            # Inlined so a packet without a field costs no call;
+            # _async_rotate_merged_advertisement_data mirrors this merge, so
+            # keep the two in sync.
             has_service_uuids = bool(service_uuids)
             if (
                 has_service_uuids
@@ -857,7 +858,9 @@ class BaseHaScanner:
         with raw bytes, keys not seen since the last rotation are dropped and
         the last packet's keys are merged back in, so a key is gone one to two
         rotations after it was last seen. Tracking starts when a merged key is
-        missing from the last packet and then lasts until the device expires.
+        missing from the last packet and then lasts until the device expires;
+        the first time a device sends extra keys, that can take one more
+        rotation.
         Records without raw bytes, from scanners that only send parsed fields,
         keep plain merging.
         """
