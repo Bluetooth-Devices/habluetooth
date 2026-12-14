@@ -855,10 +855,11 @@ class BaseHaScanner:
                 if seen.carried:
                     # The first new packet since the rotation. Repeats of the
                     # one before it took the unchanged-raw shortcut, so count
-                    # that one now if it repeated after the rotation.
+                    # that one now if it repeated since the rotation (the
+                    # clock is coarse, so the same tick counts).
                     seen.carried = False
                     if (
-                        prev_info.time > self._last_merge_rotation
+                        prev_info.time >= self._last_merge_rotation
                         and (prev_raw := prev_info.raw) is not None
                     ):
                         parsed = parse_advertisement_data_bytes(prev_raw)
