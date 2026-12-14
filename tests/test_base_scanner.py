@@ -1937,6 +1937,31 @@ async def test_rotation_keeps_a_packet_that_only_repeated_since_the_last_one() -
 
 @pytest.mark.usefixtures("enable_bluetooth")
 @pytest.mark.asyncio
+async def test_rotation_counts_a_repeat_in_its_own_clock_tick() -> None:
+    """A repeat stamped with the rotation's own coarse time counts as seen."""
+    other_packet = _raw_packet((0xFFF1,), manufacturer_data={0x0B: b"\x01"})
+    with _registered_scanner() as scanner:
+        _send(scanner, _CORRUPT_PACKET)
+        _send(scanner, other_packet)
+        _send(scanner, _CLEAN_PACKET)
+        _rotate(scanner)
+        _send(scanner, other_packet)
+        _send(scanner, _CLEAN_PACKET)
+        _rotate(scanner)
+        scanner.inject_raw_advertisement(
+            _ROTATING_ADDRESS, -60, _CLEAN_PACKET, now=scanner._last_merge_rotation
+        )
+        _send(scanner, other_packet)
+        _rotate(scanner)
+        assert _merged_keys(scanner) == (
+            {_uuid16(0xFFF0), _uuid16(0xFFF1)},
+            set(),
+            {0x0A, 0x0B},
+        )
+
+
+@pytest.mark.usefixtures("enable_bluetooth")
+@pytest.mark.asyncio
 async def test_fresh_manufacturer_ids_stay_within_the_merge_cap() -> None:
     """IDs the merge cap evicted are not kept in the fresh-key tracking."""
     with _registered_scanner() as scanner:
