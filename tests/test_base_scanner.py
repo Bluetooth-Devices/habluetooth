@@ -55,7 +55,7 @@ from . import (
 from .conftest import FakeBluetoothAdapters, MockBluetoothManagerWithCallbacks
 
 if TYPE_CHECKING:
-    from collections.abc import Iterator
+    from collections.abc import Iterable, Iterator
 
 
 @pytest.mark.parametrize("name_2", [None, "w"])
@@ -1556,6 +1556,41 @@ def _registered_scanner(source: str = "esp32") -> Iterator[FakeScanner]:
         unsetup()
 
 
+def _raw_packet(
+    uuids: tuple[int, ...] = (),
+    service_data: dict[int, bytes] | None = None,
+    manufacturer_data: dict[int, bytes] | None = None,
+) -> bytes:
+    """Build a raw advertisement from 16-bit UUIDs, service data and company IDs."""
+    adv = b"\x02\x01\x06"
+    for uuid in uuids:
+        adv += b"\x03\x03" + uuid.to_bytes(2, "little")
+    for uuid, value in (service_data or {}).items():
+        adv += bytes((len(value) + 3, 0x16)) + uuid.to_bytes(2, "little") + value
+    for company_id, value in (manufacturer_data or {}).items():
+        adv += bytes((len(value) + 3, 0xFF)) + company_id.to_bytes(2, "little") + value
+    return adv
+
+
+def _send(scanner: FakeScanner, raw: bytes, rssi: int = -60) -> None:
+    scanner.inject_raw_advertisement(_ROTATING_ADDRESS, rssi, raw)
+
+
+def _restored_history(
+    adv: AdvertisementData, raw: bytes
+) -> DiscoveredDeviceAdvertisementData:
+    """Saved history holding one record for the rotating device."""
+    return DiscoveredDeviceAdvertisementData(
+        connectable=False,
+        expire_seconds=FALLBACK_MAXIMUM_STALE_ADVERTISEMENT_SECONDS,
+        discovered_device_advertisement_datas={
+            _ROTATING_ADDRESS: (_ROTATING_DEVICE, adv)
+        },
+        discovered_device_timestamps={_ROTATING_ADDRESS: monotonic_time_coarse()},
+        discovered_device_raw={_ROTATING_ADDRESS: raw},
+    )
+
+
 def _inject(
     scanner: FakeScanner,
     manufacturer_data: dict[int, bytes],
@@ -1572,10 +1607,7 @@ def _inject(
             ),
         )
         return
-    adv = b"\x02\x01\x06"
-    for company_id, value in manufacturer_data.items():
-        adv += bytes((len(value) + 3, 0xFF)) + company_id.to_bytes(2, "little") + value
-    scanner.inject_raw_advertisement(_ROTATING_ADDRESS, rssi, adv)
+    _send(scanner, _raw_packet(manufacturer_data=manufacturer_data), rssi)
 
 
 def _merged(scanner: FakeScanner) -> dict[int, bytes]:
@@ -1719,19 +1751,11 @@ async def test_returning_reading_behind_constant_id_dispatched(raw: bool) -> Non
 @pytest.mark.asyncio
 async def test_restored_manufacturer_data_keeps_newest_ids() -> None:
     """History saved before the cap is trimmed to the last company IDs on restore."""
-    history = DiscoveredDeviceAdvertisementData(
-        connectable=False,
-        expire_seconds=FALLBACK_MAXIMUM_STALE_ADVERTISEMENT_SECONDS,
-        discovered_device_advertisement_datas={
-            _ROTATING_ADDRESS: (
-                _ROTATING_DEVICE,
-                generate_advertisement_data(
-                    manufacturer_data=dict.fromkeys(range(40), b"\x01")
-                ),
-            )
-        },
-        discovered_device_timestamps={_ROTATING_ADDRESS: monotonic_time_coarse()},
-        discovered_device_raw={_ROTATING_ADDRESS: b"\x02\x01\x06"},
+    history = _restored_history(
+        generate_advertisement_data(
+            manufacturer_data=dict.fromkeys(range(40), b"\x01")
+        ),
+        b"\x02\x01\x06",
     )
     expected = list(range(40 - MAX_MERGED_MANUFACTURER_IDS, 40))
     with _registered_scanner() as scanner:
@@ -1782,28 +1806,8 @@ async def test_new_owner_with_other_order_not_dispatched() -> None:
         assert len(discovered) == 3
 
 
-def _raw_packet(
-    uuids: tuple[int, ...] = (),
-    service_data: dict[int, bytes] | None = None,
-    manufacturer_data: dict[int, bytes] | None = None,
-) -> bytes:
-    """Build a raw advertisement from 16-bit UUIDs, service data and company IDs."""
-    adv = b"\x02\x01\x06"
-    for uuid in uuids:
-        adv += b"\x03\x03" + uuid.to_bytes(2, "little")
-    for uuid, value in (service_data or {}).items():
-        adv += bytes((len(value) + 3, 0x16)) + uuid.to_bytes(2, "little") + value
-    for company_id, value in (manufacturer_data or {}).items():
-        adv += bytes((len(value) + 3, 0xFF)) + company_id.to_bytes(2, "little") + value
-    return adv
-
-
 def _uuid16(uuid: int) -> str:
     return f"0000{uuid:04x}-0000-1000-8000-00805f9b34fb"
-
-
-def _send(scanner: FakeScanner, raw: bytes) -> None:
-    scanner.inject_raw_advertisement(_ROTATING_ADDRESS, -60, raw)
 
 
 def _merged_keys(scanner: FakeScanner) -> tuple[set[str], set[str], set[int]]:
@@ -1971,57 +1975,39 @@ async def test_rotation_leaves_scanners_without_raw_data_alone() -> None:
 
 
 @pytest.mark.parametrize(
-    "saved_raw", [_CLEAN_PACKET, b"\x02\x01\x06"], ids=["same_raw", "other_raw"]
+    ("service_uuids", "manufacturer_data", "saved_raw"),
+    [
+        (range(1, 50), {0x0A: b"\x01", 0x2E28: b"\x00"}, _CLEAN_PACKET),
+        (range(1, 50), {0x0A: b"\x01", 0x2E28: b"\x00"}, b"\x02\x01\x06"),
+        ((0x1234,), {0x0A: b"\x01"}, _CLEAN_PACKET),
+    ],
+    ids=["same_raw", "other_raw", "same_count"],
 )
 @pytest.mark.usefixtures("enable_bluetooth")
 @pytest.mark.asyncio
-async def test_rotation_drops_restored_junk(saved_raw: bytes) -> None:
-    """Junk saved before the fix is dropped, even if every packet repeats the raw."""
-    history = DiscoveredDeviceAdvertisementData(
-        connectable=False,
-        expire_seconds=FALLBACK_MAXIMUM_STALE_ADVERTISEMENT_SECONDS,
-        discovered_device_advertisement_datas={
-            _ROTATING_ADDRESS: (
-                _ROTATING_DEVICE,
-                generate_advertisement_data(
-                    service_uuids=[_uuid16(i) for i in range(1, 50)],
-                    manufacturer_data={0x0A: b"\x01", 0x2E28: b"\x00"},
-                ),
-            )
-        },
-        discovered_device_timestamps={_ROTATING_ADDRESS: monotonic_time_coarse()},
-        discovered_device_raw={_ROTATING_ADDRESS: saved_raw},
+async def test_rotation_drops_restored_junk(
+    service_uuids: Iterable[int],
+    manufacturer_data: dict[int, bytes],
+    saved_raw: bytes,
+) -> None:
+    """
+    Junk saved before the fix is dropped.
+
+    Also when every packet repeats the saved raw, and when the stale UUID is
+    replaced by as many live ones.
+    """
+    history = _restored_history(
+        generate_advertisement_data(
+            service_uuids=[_uuid16(i) for i in service_uuids],
+            manufacturer_data=manufacturer_data,
+        ),
+        saved_raw,
     )
     with _registered_scanner() as scanner:
+        scanner._fresh_advertisement_data["AA:BB:CC:DD:EE:FF"] = (set(), set(), set())
         scanner.restore_discovered_devices(history)
-        _send(scanner, _CLEAN_PACKET)
-        _rotate(scanner)
-        _send(scanner, _CLEAN_PACKET)
-        _rotate(scanner)
-        assert _merged_keys(scanner) == ({_uuid16(0xFFF0)}, set(), {0x0A})
-
-
-@pytest.mark.usefixtures("enable_bluetooth")
-@pytest.mark.asyncio
-async def test_rotation_drops_restored_key_of_same_count() -> None:
-    """A restored stale UUID goes even when the live packet has as many UUIDs."""
-    history = DiscoveredDeviceAdvertisementData(
-        connectable=False,
-        expire_seconds=FALLBACK_MAXIMUM_STALE_ADVERTISEMENT_SECONDS,
-        discovered_device_advertisement_datas={
-            _ROTATING_ADDRESS: (
-                _ROTATING_DEVICE,
-                generate_advertisement_data(
-                    service_uuids=[_uuid16(0x1234)],
-                    manufacturer_data={0x0A: b"\x01"},
-                ),
-            )
-        },
-        discovered_device_timestamps={_ROTATING_ADDRESS: monotonic_time_coarse()},
-        discovered_device_raw={_ROTATING_ADDRESS: _CLEAN_PACKET},
-    )
-    with _registered_scanner() as scanner:
-        scanner.restore_discovered_devices(history)
+        # Restoring replaces the records, so their tracking goes too.
+        assert scanner._fresh_advertisement_data == {}
         for _ in range(2):
             _send(scanner, _CLEAN_PACKET)
             _rotate(scanner)

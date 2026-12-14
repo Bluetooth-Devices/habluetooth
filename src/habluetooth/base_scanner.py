@@ -100,7 +100,7 @@ def _merge_manufacturer_data(
     Returns ``prev`` itself when the packet already is its newest tail, so an
     unchanged device keeps the same object, as does a packet without any.
     """
-    if not new or new is prev or _is_newest_tail(prev, new):
+    if _is_newest_tail(prev, new):
         return prev
     merged = prev.copy()
     for id_, value in new.items():
@@ -196,9 +196,7 @@ class BaseHaScanner:
         # Scanners only care about connectable devices. The manager
         # will handle taking care of availability for non-connectable devices
         self._expire_seconds = CONNECTABLE_FALLBACK_MAXIMUM_STALE_ADVERTISEMENT_SECONDS
-        # Per address, the service UUIDs, service data UUIDs and company IDs
-        # seen since the last rotation, kept only while some merged key has not
-        # been seen again; see _async_rotate_merged_advertisement_data.
+        # See _async_rotate_merged_advertisement_data.
         self._fresh_advertisement_data: dict[
             str, tuple[set[str], set[str], set[int]]
         ] = {}
@@ -544,6 +542,7 @@ class BaseHaScanner:
                 raw,
             )
         self._previous_service_info = previous_service_info
+        self._fresh_advertisement_data.clear()
         # Expire anything that is too old
         self._async_expire_devices()
         # Seed the cross-scanner name cache with each restored entry so that
@@ -860,9 +859,10 @@ class BaseHaScanner:
         rotations after it was last seen. Tracking starts when a merged key is
         missing from the last packet and then lasts until the device expires;
         the first time a device sends extra keys, that can take one more
-        rotation.
-        Records without raw bytes, from scanners that only send parsed fields,
-        keep plain merging.
+        rotation. ``_fresh_advertisement_data`` holds, per tracked address,
+        the service UUIDs, service data UUIDs and company IDs seen since the
+        last rotation. Records without raw bytes, from scanners that only send
+        parsed fields, keep plain merging.
         """
         fresh_advertisement_data = self._fresh_advertisement_data
         for prev_info in list(self._previous_service_info.values()):
@@ -872,38 +872,48 @@ class BaseHaScanner:
             service_uuids = prev_info.service_uuids
             service_data = prev_info.service_data
             manufacturer_data = prev_info.manufacturer_data
-            parsed = parse_advertisement_data_bytes(raw)
             if (fresh := fresh_advertisement_data.get(address)) is not None:
-                # Keep the keys seen since the last rotation, plus the last
-                # packet's, which a restored record may lack.
                 fresh_uuids, fresh_service_data, fresh_manufacturer_data = fresh
-                service_uuids = list(
-                    {*parsed[1], *[u for u in service_uuids if u in fresh_uuids]}
-                )
-                service_data = {
-                    **{
-                        k: v for k, v in service_data.items() if k in fresh_service_data
-                    },
-                    **parsed[2],
-                }
-                manufacturer_data = _merge_manufacturer_data(
-                    {
-                        k: v
-                        for k, v in manufacturer_data.items()
-                        if k in fresh_manufacturer_data
-                    },
-                    parsed[3],
-                )
-                self._replace_merged_data(
-                    prev_info, service_uuids, service_data, manufacturer_data, raw
-                )
-                # Start the next interval empty: the next rotation merges the
-                # then-last packet back in, so seeding from this one would
-                # keep its keys (perhaps a corrupt frame) a rotation longer.
+                if not (
+                    fresh_uuids.issuperset(service_uuids)
+                    and fresh_service_data.issuperset(service_data)
+                    and fresh_manufacturer_data.issuperset(manufacturer_data)
+                ):
+                    # Keep the keys seen since the last rotation, plus the
+                    # last packet's.
+                    parsed = parse_advertisement_data_bytes(raw)
+                    service_uuids = list(
+                        {*parsed[1], *[u for u in service_uuids if u in fresh_uuids]}
+                    )
+                    service_data = {
+                        **{
+                            k: v
+                            for k, v in service_data.items()
+                            if k in fresh_service_data
+                        },
+                        **parsed[2],
+                    }
+                    manufacturer_data = _merge_manufacturer_data(
+                        {
+                            k: v
+                            for k, v in manufacturer_data.items()
+                            if k in fresh_manufacturer_data
+                        },
+                        parsed[3],
+                    )
+                    self._replace_merged_data(
+                        prev_info, service_uuids, service_data, manufacturer_data, raw
+                    )
+                # Every merged key was seen, or is now dropped. Start the next
+                # interval empty: the next rotation merges the then-last packet
+                # back in, so seeding from this one would keep its keys
+                # (perhaps a corrupt frame) a rotation longer.
                 fresh_uuids.clear()
                 fresh_service_data.clear()
                 fresh_manufacturer_data.clear()
-            elif (
+                continue
+            parsed = parse_advertisement_data_bytes(raw)
+            if (
                 set(parsed[1]) != set(service_uuids)
                 or parsed[2].keys() != service_data.keys()
                 or parsed[3].keys() != manufacturer_data.keys()

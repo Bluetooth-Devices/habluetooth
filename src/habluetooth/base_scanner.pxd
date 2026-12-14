@@ -166,7 +166,7 @@ cdef class BaseHaScanner:
         parsed=tuple,
         prev_info=BluetoothServiceInfoBleak
     )
-    cpdef void _async_rotate_merged_advertisement_data(self)
+    cdef void _async_rotate_merged_advertisement_data(self)
 
     cpdef void _schedule_expire_devices(self)
 
