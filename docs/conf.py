@@ -7,7 +7,7 @@
 project = "habluetooth"
 copyright = "2023, J. Nick Koston"
 author = "J. Nick Koston"
-release = "8.1.3"
+release = "9.0.0"
 
 # General configuration
 extensions = [

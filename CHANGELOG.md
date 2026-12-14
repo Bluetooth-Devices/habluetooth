@@ -1,5 +1,13 @@
 # Changelog
 
+## v9.0.0 (2026-12-14)
+
+### Bug fixes
+
+
+- Drop merged advertisement keys a raw device stopped sending ([`0b09397`](https://github.com/Bluetooth-Devices/habluetooth/commit/0b09397b932c7d4e75330b7b964fc4e020d63a04))
+
+
 ## v8.1.3 (2026-12-14)
 
 ### Bug fixes
