@@ -1,5 +1,13 @@
 # Changelog
 
+## v8.1.2 (2026-12-14)
+
+### Bug fixes
+
+
+- Drain the bluez mgmt socket fully on each read ([`f9cd7a5`](https://github.com/Bluetooth-Devices/habluetooth/commit/f9cd7a5ae2d139b07ba11bd8e2843da45a9621f5))
+
+
 ## v8.1.1 (2026-12-13)
 
 ### Bug fixes
