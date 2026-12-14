@@ -1,5 +1,13 @@
 # Changelog
 
+## v8.1.3 (2026-12-14)
+
+### Bug fixes
+
+
+- Let a renamed device name replace a stale longer one ([`6f51a71`](https://github.com/Bluetooth-Devices/habluetooth/commit/6f51a71940fdf107e227ac9c7ee4db388dcc752b))
+
+
 ## v8.1.2 (2026-12-14)
 
 ### Bug fixes
