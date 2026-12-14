@@ -854,10 +854,12 @@ class BaseHaScanner:
 
         Merging keeps every service UUID, service data UUID and company ID a
         device sent, so one corrupt frame stayed forever (#645). For records
-        with raw bytes, keys not seen since the last rotation are dropped, and
-        tracking restarts from the last packet, so a key is gone one to two
-        rotations after it was last seen. Records without raw bytes, from
-        scanners that only send parsed fields, keep plain merging.
+        with raw bytes, keys not seen since the last rotation are dropped and
+        the last packet's keys are merged back in, so a key is gone one to two
+        rotations after it was last seen. Tracking starts when a merged key is
+        missing from the last packet and then lasts until the device expires.
+        Records without raw bytes, from scanners that only send parsed fields,
+        keep plain merging.
         """
         fresh_advertisement_data = self._fresh_advertisement_data
         for prev_info in list(self._previous_service_info.values()):
@@ -892,22 +894,22 @@ class BaseHaScanner:
                 self._replace_merged_data(
                     prev_info, service_uuids, service_data, manufacturer_data, raw
                 )
-            fresh_uuids = set(parsed[1])
-            fresh_service_data = set(parsed[2])
-            fresh_manufacturer_data = set(parsed[3])
-            if (
-                fresh_uuids == set(service_uuids)
-                and fresh_service_data == service_data.keys()
-                and fresh_manufacturer_data == manufacturer_data.keys()
+                # Start the next interval empty: the next rotation merges the
+                # then-last packet back in, so seeding from this one would
+                # keep its keys (perhaps a corrupt frame) a rotation longer.
+                fresh_uuids.clear()
+                fresh_service_data.clear()
+                fresh_manufacturer_data.clear()
+            elif (
+                set(parsed[1]) != set(service_uuids)
+                or parsed[2].keys() != service_data.keys()
+                or parsed[3].keys() != manufacturer_data.keys()
             ):
-                # The last packet holds every merged key.
-                fresh_advertisement_data.pop(address, None)
-            else:
-                fresh_advertisement_data[address] = (
-                    fresh_uuids,
-                    fresh_service_data,
-                    fresh_manufacturer_data,
-                )
+                # Some merged key is missing from the last packet: track the
+                # keys the device sends from now on. Once tracked, the device
+                # stays tracked, so a corrupt last packet that holds every
+                # merged key cannot end the tracking early.
+                fresh_advertisement_data[address] = (set(), set(), set())
 
     def _cancel_expire_devices(self) -> None:
         """Cancel the expiration of old devices."""

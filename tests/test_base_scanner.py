@@ -1851,7 +1851,10 @@ async def test_rotation_drops_keys_a_raw_device_stopped_sending() -> None:
         assert _merged_keys(scanner) == _CORRUPT_KEYS
         _rotate(scanner)
         assert _merged_keys(scanner) == _CLEAN_KEYS
-        assert scanner._fresh_advertisement_data == {}
+        # Still tracked, with nothing seen yet in the new interval.
+        assert scanner._fresh_advertisement_data == {
+            _ROTATING_ADDRESS: (set(), set(), set())
+        }
         # The raw bytes still match, so the next packet takes the fast path.
         info = scanner._previous_service_info[_ROTATING_ADDRESS]
         _send(scanner, _CLEAN_PACKET)
@@ -1859,6 +1862,39 @@ async def test_rotation_drops_keys_a_raw_device_stopped_sending() -> None:
             scanner._previous_service_info[_ROTATING_ADDRESS].service_uuids
             is info.service_uuids
         )
+
+
+@pytest.mark.usefixtures("enable_bluetooth")
+@pytest.mark.asyncio
+async def test_rotation_leaves_a_steady_device_untracked() -> None:
+    """A device whose packet holds every merged key costs no tracking."""
+    with _registered_scanner() as scanner:
+        _send(scanner, _CLEAN_PACKET)
+        _rotate(scanner)
+        _rotate(scanner)
+        assert _merged_keys(scanner) == _CLEAN_KEYS
+        assert scanner._fresh_advertisement_data == {}
+
+
+@pytest.mark.usefixtures("enable_bluetooth")
+@pytest.mark.asyncio
+async def test_rotation_drops_a_corrupt_last_packet_after_one_more_rotation() -> None:
+    """A corrupt frame that is the last packet before a rotation is not seeded."""
+    with _registered_scanner() as scanner:
+        _send(scanner, _CLEAN_PACKET)
+        _send(scanner, _CORRUPT_PACKET)
+        _send(scanner, _CLEAN_PACKET)
+        _rotate(scanner)
+        assert _ROTATING_ADDRESS in scanner._fresh_advertisement_data
+        # The corrupt frame comes back once, as the last packet of an interval.
+        _send(scanner, _CORRUPT_PACKET)
+        _rotate(scanner)
+        assert _merged_keys(scanner) == _CORRUPT_KEYS
+        for _ in range(3):
+            _send(scanner, _CLEAN_PACKET)
+        # Not seen in this interval, so the next rotation drops it.
+        _rotate(scanner)
+        assert _merged_keys(scanner) == _CLEAN_KEYS
 
 
 @pytest.mark.usefixtures("enable_bluetooth")
