@@ -19,6 +19,7 @@ from .const import (
     CALLBACK_TYPE,
     CONNECTABLE_FALLBACK_MAXIMUM_STALE_ADVERTISEMENT_SECONDS,
     MAX_MERGED_MANUFACTURER_IDS,
+    MERGED_ADVERTISEMENT_DATA_ROTATE_SECONDS,
     SCANNER_WATCHDOG_INTERVAL,
     SCANNER_WATCHDOG_TIMEOUT,
 )
@@ -113,6 +114,39 @@ def _merge_manufacturer_data(
     return merged
 
 
+class _SeenKeys:
+    """The keys a tracked device sent since the last rotation."""
+
+    __slots__ = ("carried", "manufacturer_data", "service_data", "service_uuids")
+
+    def __init__(self) -> None:
+        """Start an interval with nothing seen."""
+        self.service_uuids: set[str] = set()
+        self.service_data: set[str] = set()
+        self.manufacturer_data: set[int] = set()
+        # The device's next new packet still has to count the one before it.
+        self.carried = True
+
+    def add(
+        self,
+        service_uuids: list[_str],
+        service_data: dict[_str, bytes],
+        manufacturer_data: dict[_int, bytes],
+    ) -> None:
+        """Count a packet's keys as seen."""
+        self.service_uuids.update(service_uuids)
+        self.service_data.update(service_data)
+        self.manufacturer_data.update(manufacturer_data)
+
+    def covers(self, info: BluetoothServiceInfoBleak) -> bool:
+        """Return whether every key merged into the record was seen."""
+        return (
+            self.service_uuids.issuperset(info.service_uuids)
+            and self.service_data.issuperset(info.service_data)
+            and self.manufacturer_data.issuperset(info.manufacturer_data)
+        )
+
+
 class BaseHaScanner:
     """Base class for high availability BLE scanners."""
 
@@ -127,8 +161,10 @@ class BaseHaScanner:
         "_connecting",
         "_details",
         "_expire_seconds",
+        "_fresh_advertisement_data",
         "_last_connect_completed_time",
         "_last_detection",
+        "_last_merge_rotation",
         "_loop",
         "_manager",
         "_previous_service_info",
@@ -193,6 +229,9 @@ class BaseHaScanner:
         # Scanners only care about connectable devices. The manager
         # will handle taking care of availability for non-connectable devices
         self._expire_seconds = CONNECTABLE_FALLBACK_MAXIMUM_STALE_ADVERTISEMENT_SECONDS
+        # See _async_rotate_merged_advertisement_data.
+        self._fresh_advertisement_data: dict[str, _SeenKeys] = {}
+        self._last_merge_rotation = monotonic_time_coarse()
         self._details: dict[str, str | HaBluetoothConnector] = {"source": source}
         self._cancel_track: asyncio.TimerHandle | None = None
         self._connect_failures: dict[str, int] = {}
@@ -518,6 +557,16 @@ class BaseHaScanner:
                     )
                 )
                 raw = None
+            elif raw is not None:
+                # The rotation relies on a record holding its last packet's
+                # keys, so parse the next packet if this one does not.
+                parsed = parse_advertisement_data_bytes(raw)
+                if not (
+                    set(adv.service_uuids).issuperset(parsed[1])
+                    and adv.service_data.keys() >= parsed[2].keys()
+                    and adv.manufacturer_data.keys() >= parsed[3].keys()
+                ):
+                    raw = None
             previous_service_info[address] = BluetoothServiceInfoBleak(
                 device.name or address,
                 address,
@@ -534,6 +583,7 @@ class BaseHaScanner:
                 raw,
             )
         self._previous_service_info = previous_service_info
+        self._fresh_advertisement_data.clear()
         # Expire anything that is too old
         self._async_expire_devices()
         # Seed the cross-scanner name cache with each restored entry so that
@@ -593,26 +643,38 @@ class BaseHaScanner:
             address: info.raw for address, info in self._previous_service_info.items()
         }
 
-    def _clear_advertisement_merge_history(self, address: str) -> None:
-        """Keep the device reachable but drop the advertisement data it merges into."""
-        if (prev_info := self._previous_service_info.get(address)) is None:
-            return
+    def _replace_merged_data(
+        self,
+        prev_info: BluetoothServiceInfoBleak,
+        service_uuids: list[_str],
+        service_data: dict[_str, bytes],
+        manufacturer_data: _ManufacturerData,
+        raw: _bytes | None,
+    ) -> None:
+        """Store a copy of a device's record with other merged data."""
         info = BluetoothServiceInfoBleak.__new__(BluetoothServiceInfoBleak)
         info.device = prev_info.device
         info.name = prev_info.name
-        info.manufacturer_data = {}
-        info.service_data = {}
-        info.service_uuids = []
-        info.address = address
+        info.service_uuids = service_uuids
+        info.service_data = service_data
+        info.manufacturer_data = manufacturer_data
+        info.address = prev_info.address
         info.rssi = prev_info.rssi
         info.source = self.source
         info._advertisement = None
         info.connectable = self.connectable
         info.time = prev_info.time
         info.tx_power = prev_info.tx_power
+        info.raw = raw
+        self._previous_service_info[prev_info.address] = info
+
+    def _clear_advertisement_merge_history(self, address: str) -> None:
+        """Keep the device reachable but drop the advertisement data it merges into."""
+        if (prev_info := self._previous_service_info.get(address)) is None:
+            return
         # No raw bytes, so the unchanged-raw shortcut cannot reuse this record
-        info.raw = None
-        self._previous_service_info[address] = info
+        self._replace_merged_data(prev_info, [], {}, {}, None)
+        self._fresh_advertisement_data.pop(address, None)
 
     def _async_on_discovering(self, discovering: bool) -> None:
         """Handle mgmt discovery starting or stopping; only HaScannerMgmt cares."""
@@ -791,6 +853,28 @@ class BaseHaScanner:
             else:
                 info.manufacturer_data = manufacturer_data
 
+            if (
+                raw is not None
+                and (seen := self._fresh_advertisement_data.get(address)) is not None
+            ):
+                # Some merged key was not seen since the last rotation.
+                if seen.carried:
+                    # The first new packet since the rotation. Repeats of the
+                    # one before it took the unchanged-raw shortcut, so count
+                    # that one now if it repeated since the rotation (the
+                    # clock is coarse, so the same tick counts).
+                    seen.carried = False
+                    if (
+                        prev_info.time >= self._last_merge_rotation
+                        and (prev_raw := prev_info.raw) is not None
+                    ):
+                        parsed = parse_advertisement_data_bytes(prev_raw)
+                        seen.add(parsed[1], parsed[2], parsed[3])
+                seen.add(service_uuids, service_data, manufacturer_data)
+                if len(seen.manufacturer_data) > MAX_MERGED_MANUFACTURER_IDS:
+                    # IDs the merge cap evicted no longer need tracking.
+                    seen.manufacturer_data.intersection_update(info.manufacturer_data)
+
         info.address = address
         info.rssi = rssi
         info.source = self.source
@@ -812,6 +896,63 @@ class BaseHaScanner:
         ]
         for address in expired:
             del self._previous_service_info[address]
+            self._fresh_advertisement_data.pop(address, None)
+        if now - self._last_merge_rotation >= MERGED_ADVERTISEMENT_DATA_ROTATE_SECONDS:
+            self._last_merge_rotation = now
+            self._async_rotate_merged_advertisement_data()
+
+    def _async_rotate_merged_advertisement_data(self) -> None:
+        """
+        Drop merged keys a device stopped sending.
+
+        Merging keeps every service UUID, service data UUID and company ID a
+        device sent, so one corrupt frame stayed forever (#645). For records
+        with raw bytes, keys not seen since the last rotation are dropped, so
+        a key is gone one to two
+        rotations after it was last seen. Tracking starts when a merged key is
+        missing from the last packet and then lasts until the device expires;
+        the first time a device sends extra keys, that can take one more
+        rotation. ``_fresh_advertisement_data`` holds a ``_SeenKeys`` per
+        tracked address. Records without raw bytes, from scanners that only
+        send parsed fields, keep plain merging.
+        """
+        fresh_advertisement_data = self._fresh_advertisement_data
+        for prev_info in list(self._previous_service_info.values()):
+            if (raw := prev_info.raw) is None:
+                continue
+            address = prev_info.address
+            parsed = parse_advertisement_data_bytes(raw)
+            if (seen := fresh_advertisement_data.get(address)) is not None:
+                # The record holds its last packet's keys, so keeping only
+                # the seen keys keeps them too.
+                seen.add(parsed[1], parsed[2], parsed[3])
+                if not seen.covers(prev_info):
+                    self._replace_merged_data(
+                        prev_info,
+                        [u for u in prev_info.service_uuids if u in seen.service_uuids],
+                        {
+                            k: v
+                            for k, v in prev_info.service_data.items()
+                            if k in seen.service_data
+                        },
+                        {
+                            k: v
+                            for k, v in prev_info.manufacturer_data.items()
+                            if k in seen.manufacturer_data
+                        },
+                        raw,
+                    )
+            elif (
+                set(parsed[1]) == set(prev_info.service_uuids)
+                and parsed[2].keys() == prev_info.service_data.keys()
+                and parsed[3].keys() == prev_info.manufacturer_data.keys()
+            ):
+                # The last packet holds every merged key.
+                continue
+            # Count afresh for the next interval. Once tracked, a device stays
+            # tracked, so a corrupt last packet that holds every merged key
+            # cannot end the tracking early.
+            fresh_advertisement_data[address] = _SeenKeys()
 
     def _cancel_expire_devices(self) -> None:
         """Cancel the expiration of old devices."""

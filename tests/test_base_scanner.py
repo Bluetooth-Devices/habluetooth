@@ -28,10 +28,12 @@ from habluetooth import (
     get_manager,
     set_manager,
 )
+from habluetooth.base_scanner import _SeenKeys
 from habluetooth.const import (
     CONNECTABLE_FALLBACK_MAXIMUM_STALE_ADVERTISEMENT_SECONDS,
     FALLBACK_MAXIMUM_STALE_ADVERTISEMENT_SECONDS,
     MAX_MERGED_MANUFACTURER_IDS,
+    MERGED_ADVERTISEMENT_DATA_ROTATE_SECONDS,
     SCANNER_WATCHDOG_INTERVAL,
     SCANNER_WATCHDOG_TIMEOUT,
 )
@@ -54,7 +56,7 @@ from . import (
 from .conftest import FakeBluetoothAdapters, MockBluetoothManagerWithCallbacks
 
 if TYPE_CHECKING:
-    from collections.abc import Iterator
+    from collections.abc import Iterable, Iterator
 
 
 @pytest.mark.parametrize("name_2", [None, "w"])
@@ -1555,6 +1557,41 @@ def _registered_scanner(source: str = "esp32") -> Iterator[FakeScanner]:
         unsetup()
 
 
+def _raw_packet(
+    uuids: tuple[int, ...] = (),
+    service_data: dict[int, bytes] | None = None,
+    manufacturer_data: dict[int, bytes] | None = None,
+) -> bytes:
+    """Build a raw advertisement from 16-bit UUIDs, service data and company IDs."""
+    adv = b"\x02\x01\x06"
+    for uuid in uuids:
+        adv += b"\x03\x03" + uuid.to_bytes(2, "little")
+    for uuid, value in (service_data or {}).items():
+        adv += bytes((len(value) + 3, 0x16)) + uuid.to_bytes(2, "little") + value
+    for company_id, value in (manufacturer_data or {}).items():
+        adv += bytes((len(value) + 3, 0xFF)) + company_id.to_bytes(2, "little") + value
+    return adv
+
+
+def _send(scanner: FakeScanner, raw: bytes, rssi: int = -60) -> None:
+    scanner.inject_raw_advertisement(_ROTATING_ADDRESS, rssi, raw)
+
+
+def _restored_history(
+    adv: AdvertisementData, raw: bytes
+) -> DiscoveredDeviceAdvertisementData:
+    """Saved history holding one record for the rotating device."""
+    return DiscoveredDeviceAdvertisementData(
+        connectable=False,
+        expire_seconds=FALLBACK_MAXIMUM_STALE_ADVERTISEMENT_SECONDS,
+        discovered_device_advertisement_datas={
+            _ROTATING_ADDRESS: (_ROTATING_DEVICE, adv)
+        },
+        discovered_device_timestamps={_ROTATING_ADDRESS: monotonic_time_coarse()},
+        discovered_device_raw={_ROTATING_ADDRESS: raw},
+    )
+
+
 def _inject(
     scanner: FakeScanner,
     manufacturer_data: dict[int, bytes],
@@ -1571,10 +1608,7 @@ def _inject(
             ),
         )
         return
-    adv = b"\x02\x01\x06"
-    for company_id, value in manufacturer_data.items():
-        adv += bytes((len(value) + 3, 0xFF)) + company_id.to_bytes(2, "little") + value
-    scanner.inject_raw_advertisement(_ROTATING_ADDRESS, rssi, adv)
+    _send(scanner, _raw_packet(manufacturer_data=manufacturer_data), rssi)
 
 
 def _merged(scanner: FakeScanner) -> dict[int, bytes]:
@@ -1718,19 +1752,11 @@ async def test_returning_reading_behind_constant_id_dispatched(raw: bool) -> Non
 @pytest.mark.asyncio
 async def test_restored_manufacturer_data_keeps_newest_ids() -> None:
     """History saved before the cap is trimmed to the last company IDs on restore."""
-    history = DiscoveredDeviceAdvertisementData(
-        connectable=False,
-        expire_seconds=FALLBACK_MAXIMUM_STALE_ADVERTISEMENT_SECONDS,
-        discovered_device_advertisement_datas={
-            _ROTATING_ADDRESS: (
-                _ROTATING_DEVICE,
-                generate_advertisement_data(
-                    manufacturer_data=dict.fromkeys(range(40), b"\x01")
-                ),
-            )
-        },
-        discovered_device_timestamps={_ROTATING_ADDRESS: monotonic_time_coarse()},
-        discovered_device_raw={_ROTATING_ADDRESS: b"\x02\x01\x06"},
+    history = _restored_history(
+        generate_advertisement_data(
+            manufacturer_data=dict.fromkeys(range(40), b"\x01")
+        ),
+        b"\x02\x01\x06",
     )
     expected = list(range(40 - MAX_MERGED_MANUFACTURER_IDS, 40))
     with _registered_scanner() as scanner:
@@ -1779,3 +1805,296 @@ async def test_new_owner_with_other_order_not_dispatched() -> None:
         # The stronger scanner caught the same readings in another order.
         _inject(strong, {0x0A: b"\x01", 0x0B: b"\x01"}, rssi=-40)
         assert len(discovered) == 3
+
+
+def _uuid16(uuid: int) -> str:
+    return f"0000{uuid:04x}-0000-1000-8000-00805f9b34fb"
+
+
+def _merged_keys(scanner: FakeScanner) -> tuple[set[str], set[str], set[int]]:
+    info = scanner._previous_service_info[_ROTATING_ADDRESS]
+    return (
+        set(info.service_uuids),
+        set(info.service_data),
+        set(info.manufacturer_data),
+    )
+
+
+def _rotate(scanner: FakeScanner) -> None:
+    """Run the periodic sweep as if a rotation interval had passed."""
+    # Every packet so far came before this rotation, even within one clock tick.
+    for info in scanner._previous_service_info.values():
+        info.time -= 1
+    scanner._last_merge_rotation -= MERGED_ADVERTISEMENT_DATA_ROTATE_SECONDS
+    scanner._async_expire_devices()
+
+
+_CLEAN_PACKET = _raw_packet((0xFFF0,), manufacturer_data={0x0A: b"\x01"})
+_CORRUPT_PACKET = _raw_packet(
+    (0xFFF0, 0x1234), {0xFE95: b"\x71"}, {0x0A: b"\x01", 0x05A7: b"\x06"}
+)
+_CLEAN_KEYS: tuple[set[str], set[str], set[int]] = ({_uuid16(0xFFF0)}, set(), {0x0A})
+_CORRUPT_KEYS = (
+    {_uuid16(0xFFF0), _uuid16(0x1234)},
+    {_uuid16(0xFE95)},
+    {0x0A, 0x05A7},
+)
+
+
+@pytest.mark.usefixtures("enable_bluetooth")
+@pytest.mark.asyncio
+async def test_rotation_drops_keys_a_raw_device_stopped_sending() -> None:
+    """One corrupt frame no longer stays merged forever (#645)."""
+    with _registered_scanner() as scanner:
+        _send(scanner, _CLEAN_PACKET)
+        _send(scanner, _CORRUPT_PACKET)
+        for _ in range(3):
+            _send(scanner, _CLEAN_PACKET)
+        assert _merged_keys(scanner) == _CORRUPT_KEYS
+        # The sweep only rotates once the interval has passed.
+        scanner._async_expire_devices()
+        assert scanner._fresh_advertisement_data == {}
+        # The corrupt frame was seen during this interval, so it is kept once.
+        _rotate(scanner)
+        assert _merged_keys(scanner) == _CORRUPT_KEYS
+        _rotate(scanner)
+        assert _merged_keys(scanner) == _CLEAN_KEYS
+        # Still tracked, with nothing seen yet in the new interval.
+        seen = scanner._fresh_advertisement_data[_ROTATING_ADDRESS]
+        assert (seen.service_uuids, seen.service_data, seen.manufacturer_data) == (
+            set(),
+            set(),
+            set(),
+        )
+        # The raw bytes still match, so the next packet takes the fast path.
+        info = scanner._previous_service_info[_ROTATING_ADDRESS]
+        _send(scanner, _CLEAN_PACKET)
+        assert (
+            scanner._previous_service_info[_ROTATING_ADDRESS].service_uuids
+            is info.service_uuids
+        )
+
+
+@pytest.mark.usefixtures("enable_bluetooth")
+@pytest.mark.asyncio
+async def test_rotation_leaves_a_steady_device_untracked() -> None:
+    """A device whose packet holds every merged key costs no tracking."""
+    with _registered_scanner() as scanner:
+        _send(scanner, _CLEAN_PACKET)
+        _rotate(scanner)
+        _rotate(scanner)
+        assert _merged_keys(scanner) == _CLEAN_KEYS
+        assert scanner._fresh_advertisement_data == {}
+
+
+@pytest.mark.usefixtures("enable_bluetooth")
+@pytest.mark.asyncio
+async def test_rotation_drops_a_corrupt_last_packet_after_one_more_rotation() -> None:
+    """A corrupt frame that is the last packet before a rotation is not seeded."""
+    with _registered_scanner() as scanner:
+        _send(scanner, _CLEAN_PACKET)
+        _send(scanner, _CORRUPT_PACKET)
+        _send(scanner, _CLEAN_PACKET)
+        _rotate(scanner)
+        assert _ROTATING_ADDRESS in scanner._fresh_advertisement_data
+        # The corrupt frame comes back once, as the last packet of an interval.
+        _send(scanner, _CORRUPT_PACKET)
+        _rotate(scanner)
+        assert _merged_keys(scanner) == _CORRUPT_KEYS
+        for _ in range(3):
+            _send(scanner, _CLEAN_PACKET)
+        # Not seen in this interval, so the next rotation drops it.
+        _rotate(scanner)
+        assert _merged_keys(scanner) == _CLEAN_KEYS
+
+
+@pytest.mark.usefixtures("enable_bluetooth")
+@pytest.mark.asyncio
+async def test_rotation_keeps_a_packet_that_only_repeated_since_the_last_one() -> None:
+    """A packet that spans a rotation and only repeats still counts as seen."""
+    other_packet = _raw_packet((0xFFF1,), manufacturer_data={0x0B: b"\x01"})
+    with _registered_scanner() as scanner:
+        _send(scanner, _CORRUPT_PACKET)
+        _send(scanner, other_packet)
+        _send(scanner, _CLEAN_PACKET)
+        _rotate(scanner)
+        assert _ROTATING_ADDRESS in scanner._fresh_advertisement_data
+        _send(scanner, other_packet)
+        _send(scanner, _CLEAN_PACKET)
+        _rotate(scanner)
+        # The clean packet spans the rotation and then only repeats, through
+        # the unchanged-raw shortcut, until the other packet comes in.
+        for _ in range(3):
+            _send(scanner, _CLEAN_PACKET)
+        _send(scanner, other_packet)
+        _rotate(scanner)
+        assert _merged_keys(scanner) == (
+            {_uuid16(0xFFF0), _uuid16(0xFFF1)},
+            set(),
+            {0x0A, 0x0B},
+        )
+
+
+@pytest.mark.usefixtures("enable_bluetooth")
+@pytest.mark.asyncio
+async def test_rotation_counts_a_repeat_in_its_own_clock_tick() -> None:
+    """A repeat stamped with the rotation's own coarse time counts as seen."""
+    other_packet = _raw_packet((0xFFF1,), manufacturer_data={0x0B: b"\x01"})
+    with _registered_scanner() as scanner:
+        _send(scanner, _CORRUPT_PACKET)
+        _send(scanner, other_packet)
+        _send(scanner, _CLEAN_PACKET)
+        _rotate(scanner)
+        _send(scanner, other_packet)
+        _send(scanner, _CLEAN_PACKET)
+        _rotate(scanner)
+        scanner.inject_raw_advertisement(
+            _ROTATING_ADDRESS, -60, _CLEAN_PACKET, now=scanner._last_merge_rotation
+        )
+        _send(scanner, other_packet)
+        _rotate(scanner)
+        assert _merged_keys(scanner) == (
+            {_uuid16(0xFFF0), _uuid16(0xFFF1)},
+            set(),
+            {0x0A, 0x0B},
+        )
+
+
+@pytest.mark.usefixtures("enable_bluetooth")
+@pytest.mark.asyncio
+async def test_fresh_manufacturer_ids_stay_within_the_merge_cap() -> None:
+    """IDs the merge cap evicted are not kept in the fresh-key tracking."""
+    with _registered_scanner() as scanner:
+        _send(scanner, _CORRUPT_PACKET)
+        _send(scanner, _CLEAN_PACKET)
+        _rotate(scanner)
+        assert _ROTATING_ADDRESS in scanner._fresh_advertisement_data
+        for company_id in range(0x100, 0x100 + 10 * MAX_MERGED_MANUFACTURER_IDS):
+            _send(scanner, _raw_packet(manufacturer_data={company_id: b"\x01"}))
+        fresh_manufacturer_data = scanner._fresh_advertisement_data[
+            _ROTATING_ADDRESS
+        ].manufacturer_data
+        merged = scanner._previous_service_info[_ROTATING_ADDRESS].manufacturer_data
+        assert len(merged) == MAX_MERGED_MANUFACTURER_IDS
+        assert len(fresh_manufacturer_data) <= MAX_MERGED_MANUFACTURER_IDS
+        assert fresh_manufacturer_data <= merged.keys()
+
+
+@pytest.mark.usefixtures("enable_bluetooth")
+@pytest.mark.asyncio
+async def test_rotation_keeps_keys_sent_in_every_interval() -> None:
+    """A device that spreads its keys over several packets keeps all of them."""
+    first = _raw_packet((0xFFF0,), {0xFE95: b"\x01"})
+    second = _raw_packet((0xFFF1,), manufacturer_data={0x0B: b"\x02"})
+    expected = ({_uuid16(0xFFF0), _uuid16(0xFFF1)}, {_uuid16(0xFE95)}, {0x0B})
+    with _registered_scanner() as scanner:
+        for _ in range(4):
+            _send(scanner, first)
+            _send(scanner, second)
+            assert _merged_keys(scanner) == expected
+            _rotate(scanner)
+            assert _merged_keys(scanner) == expected
+            # The last packet lacks some keys, so they are tracked again.
+            assert _ROTATING_ADDRESS in scanner._fresh_advertisement_data
+
+
+@pytest.mark.usefixtures("enable_bluetooth")
+@pytest.mark.asyncio
+async def test_rotated_data_reaches_the_manager() -> None:
+    """The next packet after a rotation carries the trimmed data to callbacks."""
+    manager = get_manager()
+    discovered: list[Any] = []
+    with (
+        _registered_scanner() as scanner,
+        patch.object(manager, "_subclass_discover_info", discovered.append),
+    ):
+        _send(scanner, _CORRUPT_PACKET)
+        _send(scanner, _CLEAN_PACKET)
+        _rotate(scanner)
+        _rotate(scanner)
+        count = len(discovered)
+        _send(scanner, _CLEAN_PACKET)
+        assert len(discovered) == count + 1
+        assert set(discovered[-1].service_uuids) == {_uuid16(0xFFF0)}
+        assert set(discovered[-1].manufacturer_data) == {0x0A}
+        assert discovered[-1].service_data == {}
+
+
+@pytest.mark.usefixtures("enable_bluetooth")
+@pytest.mark.asyncio
+async def test_rotation_leaves_scanners_without_raw_data_alone() -> None:
+    """Scanners that send parsed fields keep plain merging."""
+    with _registered_scanner() as scanner:
+        _inject(scanner, {0x0A: b"\x01"})
+        _inject(scanner, {0x0B: b"\x01"})
+        _rotate(scanner)
+        _rotate(scanner)
+        assert set(_merged(scanner)) == {0x0A, 0x0B}
+        assert scanner._fresh_advertisement_data == {}
+
+
+@pytest.mark.parametrize(
+    ("service_uuids", "manufacturer_data", "saved_raw"),
+    [
+        (range(1, 50), {0x0A: b"\x01", 0x2E28: b"\x00"}, _CLEAN_PACKET),
+        (range(1, 50), {0x0A: b"\x01", 0x2E28: b"\x00"}, b"\x02\x01\x06"),
+        ((0x1234,), {0x0A: b"\x01"}, _CLEAN_PACKET),
+    ],
+    ids=["same_raw", "other_raw", "same_count"],
+)
+@pytest.mark.usefixtures("enable_bluetooth")
+@pytest.mark.asyncio
+async def test_rotation_drops_restored_junk(
+    service_uuids: Iterable[int],
+    manufacturer_data: dict[int, bytes],
+    saved_raw: bytes,
+) -> None:
+    """
+    Junk saved before the fix is dropped.
+
+    Also when every packet repeats the saved raw, and when the stale UUID is
+    replaced by as many live ones.
+    """
+    history = _restored_history(
+        generate_advertisement_data(
+            service_uuids=[_uuid16(i) for i in service_uuids],
+            manufacturer_data=manufacturer_data,
+        ),
+        saved_raw,
+    )
+    with _registered_scanner() as scanner:
+        scanner._fresh_advertisement_data["AA:BB:CC:DD:EE:FF"] = _SeenKeys()
+        scanner.restore_discovered_devices(history)
+        # Restoring replaces the records, so their tracking goes too.
+        assert scanner._fresh_advertisement_data == {}
+        for _ in range(2):
+            _send(scanner, _CLEAN_PACKET)
+            _rotate(scanner)
+        assert _merged_keys(scanner) == _CLEAN_KEYS
+
+
+@pytest.mark.usefixtures("enable_bluetooth")
+@pytest.mark.asyncio
+async def test_expired_and_cleared_devices_drop_fresh_data() -> None:
+    """Expiring a device or clearing its merge history forgets its fresh data."""
+    with _registered_scanner() as scanner:
+        _send(scanner, _CORRUPT_PACKET)
+        _send(scanner, _CLEAN_PACKET)
+        _rotate(scanner)
+        assert _ROTATING_ADDRESS in scanner._fresh_advertisement_data
+        scanner._clear_advertisement_merge_history(_ROTATING_ADDRESS)
+        assert _ROTATING_ADDRESS not in scanner._fresh_advertisement_data
+        # A cleared record has no raw bytes, so a rotation leaves it alone.
+        _rotate(scanner)
+        assert _merged_keys(scanner) == (set(), set(), set())
+        _send(scanner, _CORRUPT_PACKET)
+        _send(scanner, _CLEAN_PACKET)
+        _rotate(scanner)
+        assert _ROTATING_ADDRESS in scanner._fresh_advertisement_data
+        with patch(
+            "habluetooth.base_scanner.monotonic_time_coarse",
+            return_value=monotonic_time_coarse() + scanner._expire_seconds + 1,
+        ):
+            scanner._async_expire_devices()
+        assert _ROTATING_ADDRESS not in scanner._previous_service_info
+        assert _ROTATING_ADDRESS not in scanner._fresh_advertisement_data

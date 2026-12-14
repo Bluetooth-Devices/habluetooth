@@ -11,6 +11,7 @@ cdef object AdvertisementData
 cdef object BLEDevice
 cdef bint TYPE_CHECKING
 cdef Py_ssize_t MAX_MERGED_MANUFACTURER_IDS
+cdef double MERGED_ADVERTISEMENT_DATA_ROTATE_SECONDS
 
 cdef bint _same_order(dict prev, dict new)
 
@@ -19,6 +20,17 @@ cdef bint _is_newest_tail(dict prev, dict new)
 
 @cython.locals(merged=dict)
 cdef dict _merge_manufacturer_data(dict prev, dict new)
+
+cdef class _SeenKeys:
+
+    cdef public set service_uuids
+    cdef public set service_data
+    cdef public set manufacturer_data
+    cdef public bint carried
+
+    cdef void add(self, list service_uuids, dict service_data, dict manufacturer_data)
+
+    cdef bint covers(self, BluetoothServiceInfoBleak info)
 
 cdef class BaseHaScanner:
 
@@ -39,6 +51,8 @@ cdef class BaseHaScanner:
     cdef public object requested_mode
     cdef public dict _previous_service_info
     cdef public double _expire_seconds
+    cdef public dict _fresh_advertisement_data
+    cdef public double _last_merge_rotation
     cdef public dict _details
     cdef public object _cancel_track
     cdef public dict _connect_failures
@@ -87,6 +101,16 @@ cdef class BaseHaScanner:
     @cython.locals(info=BluetoothServiceInfoBleak)
     cdef dict _build_discovered_device_timestamps(self)
 
+    @cython.locals(info=BluetoothServiceInfoBleak)
+    cdef void _replace_merged_data(
+        self,
+        BluetoothServiceInfoBleak prev_info,
+        list service_uuids,
+        dict service_data,
+        dict manufacturer_data,
+        bytes raw
+    )
+
     @cython.locals(parsed=tuple, prev_info=BluetoothServiceInfoBleak, info=BluetoothServiceInfoBleak)
     cpdef void _async_on_raw_advertisement(
         self,
@@ -99,15 +123,15 @@ cdef class BaseHaScanner:
 
     @cython.locals(
         prev_name=str,
-        prev_discovery=tuple,
-        has_local_name=bint,
         has_manufacturer_data=bint,
         has_service_data=bint,
         has_service_uuids=bint,
         sub_value=bytes,
         super_value=bytes,
         info=BluetoothServiceInfoBleak,
-        prev_info=BluetoothServiceInfoBleak
+        prev_info=BluetoothServiceInfoBleak,
+        seen=_SeenKeys,
+        parsed=tuple
     )
     cdef void _async_on_advertisement_internal(
         self,
@@ -138,6 +162,14 @@ cdef class BaseHaScanner:
 
     @cython.locals(now=double, timestamp=double, info=BluetoothServiceInfoBleak)
     cpdef void _async_expire_devices(self)
+
+    @cython.locals(
+        fresh_advertisement_data=dict,
+        seen=_SeenKeys,
+        parsed=tuple,
+        prev_info=BluetoothServiceInfoBleak
+    )
+    cdef void _async_rotate_merged_advertisement_data(self)
 
     cpdef void _schedule_expire_devices(self)
 

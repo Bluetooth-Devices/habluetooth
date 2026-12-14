@@ -105,6 +105,9 @@ SCANNER_WATCHDOG_INTERVAL: Final = timedelta(seconds=30)
 # recently seen is dropped first.
 MAX_MERGED_MANUFACTURER_IDS: Final = 16
 
+# See BaseHaScanner._async_rotate_merged_advertisement_data.
+MERGED_ADVERTISEMENT_DATA_ROTATE_SECONDS: Final = 1800
+
 # Bound for disconnecting a removed scanner's clients; a proxy that is gone
 # may never answer, and a pending task would strongly reference the client.
 CLIENT_DISCONNECT_TIMEOUT: Final = 10.0
