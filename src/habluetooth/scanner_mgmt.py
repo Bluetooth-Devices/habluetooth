@@ -229,6 +229,7 @@ class HaScannerMgmt(BaseHaScanner):
         discovery again at that point; without this, active scanning stayed
         off until the watchdog restarted it about two minutes later.
         """
+        _LOGGER.debug("%s: kernel discovering=%s", self.name, discovering)
         if discovering:
             return
         active = self._started and self.current_mode is BluetoothScanningMode.ACTIVE
