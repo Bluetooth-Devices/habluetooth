@@ -21,11 +21,6 @@ cdef bint _is_newest_tail(dict prev, dict new)
 @cython.locals(merged=dict)
 cdef dict _merge_manufacturer_data(dict prev, dict new)
 
-cdef inline list _merge_service_uuids(list prev, list new)
-
-@cython.locals(sub_value=bytes, super_value=bytes)
-cdef inline dict _merge_service_data(dict prev, dict new)
-
 cdef class BaseHaScanner:
 
     cdef public str adapter
@@ -117,6 +112,11 @@ cdef class BaseHaScanner:
 
     @cython.locals(
         prev_name=str,
+        has_manufacturer_data=bint,
+        has_service_data=bint,
+        has_service_uuids=bint,
+        sub_value=bytes,
+        super_value=bytes,
         info=BluetoothServiceInfoBleak,
         prev_info=BluetoothServiceInfoBleak,
         fresh=tuple,

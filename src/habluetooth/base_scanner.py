@@ -114,25 +114,6 @@ def _merge_manufacturer_data(
     return merged
 
 
-def _merge_service_uuids(prev: list[_str], new: list[_str]) -> list[_str]:
-    """Merge service UUIDs like BlueZ does."""
-    if not new or new is prev or new == prev:
-        return prev
-    return list({*new, *prev})
-
-
-def _merge_service_data(
-    prev: dict[_str, bytes], new: dict[_str, bytes]
-) -> dict[_str, bytes]:
-    """Merge service data like BlueZ does; return ``prev`` if nothing changed."""
-    if not new or new is prev:
-        return prev
-    for uuid, sub_value in new.items():
-        if (super_value := prev.get(uuid)) is None or super_value != sub_value:
-            return {**prev, **new}
-    return prev
-
-
 class BaseHaScanner:
     """Base class for high availability BLE scanners."""
 
@@ -729,7 +710,7 @@ class BaseHaScanner:
             None,
         )
 
-    def _async_on_advertisement_internal(
+    def _async_on_advertisement_internal(  # noqa: C901
         self,
         address: _str,
         rssi: _int,
@@ -783,15 +764,50 @@ class BaseHaScanner:
                 info.device.name = local_name
                 info.name = local_name or address
 
-            info.service_uuids = _merge_service_uuids(
-                prev_info.service_uuids, service_uuids
-            )
-            info.service_data = _merge_service_data(
-                prev_info.service_data, service_data
-            )
-            info.manufacturer_data = _merge_manufacturer_data(
-                prev_info.manufacturer_data, manufacturer_data
-            )
+            # The merges are inlined here, so a packet without a field costs
+            # no call; the rotation uses the helpers.
+            has_service_uuids = bool(service_uuids)
+            if (
+                has_service_uuids
+                and service_uuids is not prev_info.service_uuids
+                and service_uuids != prev_info.service_uuids
+            ):
+                info.service_uuids = list({*service_uuids, *prev_info.service_uuids})
+            elif not has_service_uuids:
+                info.service_uuids = prev_info.service_uuids
+            else:
+                info.service_uuids = service_uuids
+
+            has_service_data = bool(service_data)
+            if has_service_data and service_data is not prev_info.service_data:
+                for uuid, sub_value in service_data.items():
+                    if (
+                        super_value := prev_info.service_data.get(uuid)
+                    ) is None or super_value != sub_value:
+                        info.service_data = {
+                            **prev_info.service_data,
+                            **service_data,
+                        }
+                        break
+                else:
+                    info.service_data = prev_info.service_data
+            elif not has_service_data:
+                info.service_data = prev_info.service_data
+            else:
+                info.service_data = service_data
+
+            has_manufacturer_data = bool(manufacturer_data)
+            if (
+                has_manufacturer_data
+                and manufacturer_data is not prev_info.manufacturer_data
+            ):
+                info.manufacturer_data = _merge_manufacturer_data(
+                    prev_info.manufacturer_data, manufacturer_data
+                )
+            elif not has_manufacturer_data:
+                info.manufacturer_data = prev_info.manufacturer_data
+            else:
+                info.manufacturer_data = manufacturer_data
 
             if (
                 raw is not None
@@ -856,13 +872,15 @@ class BaseHaScanner:
                 # Keep the keys seen since the last rotation, plus the last
                 # packet's, which a restored record may lack.
                 fresh_uuids, fresh_service_data, fresh_manufacturer_data = fresh
-                service_uuids = _merge_service_uuids(
-                    [u for u in service_uuids if u in fresh_uuids], parsed[1]
+                service_uuids = list(
+                    {*parsed[1], *[u for u in service_uuids if u in fresh_uuids]}
                 )
-                service_data = _merge_service_data(
-                    {k: v for k, v in service_data.items() if k in fresh_service_data},
-                    parsed[2],
-                )
+                service_data = {
+                    **{
+                        k: v for k, v in service_data.items() if k in fresh_service_data
+                    },
+                    **parsed[2],
+                }
                 manufacturer_data = _merge_manufacturer_data(
                     {
                         k: v
