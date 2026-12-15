@@ -708,6 +708,8 @@ class HaScanner(BaseHaScanner):
         if (new_adapter := result.hci_name) and new_adapter != self.adapter:
             _LOGGER.info("%s: adapter has moved to %s", self.name, new_adapter)
             self._moved_to = new_adapter
+            # An advertisement during the reset may have set it again.
+            self.scanning = False
             # Resetting by MAC again would hit the adapter under its new name.
             self._async_stop_scanner_watchdog()
             manager = self._manager

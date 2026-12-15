@@ -3227,6 +3227,7 @@ async def test_reset_reports_adapter_moved(
     try:
         scanner = HaScanner(BluetoothScanningMode.ACTIVE, "hci0", "AA:BB:CC:DD:EE:FF")
         manager._side_channel_scanners[0] = scanner
+        scanner.scanning = True
         with (
             patch.object(
                 manager, "async_adapter_moved", wraps=manager.async_adapter_moved
@@ -3249,6 +3250,7 @@ async def test_reset_reports_adapter_moved(
         mock_adapter_moved.assert_called_once_with(scanner, moved_to)
         # Another controller can take hci0; its adverts must not reach this scanner.
         assert side_channel == {}
+        assert scanner.scanning is False
 
 
 @pytest.mark.asyncio
