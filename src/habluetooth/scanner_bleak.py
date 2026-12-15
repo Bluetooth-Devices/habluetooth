@@ -671,6 +671,9 @@ class HaScanner(BaseHaScanner):
     async def _async_restart_scanner(self) -> None:
         """Restart the scanner."""
         async with self._start_stop_lock:
+            if self._moved_to:
+                # Queued before another task found the move.
+                return
             # Stop the scanner but not the watchdog
             # since we want to try again later if it's still quiet
             await self._async_stop_scanner()
@@ -784,7 +787,7 @@ class HaScanner(BaseHaScanner):
         comparison; the scheduler clamps before calling but other
         callers (subclasses, tests) may not.
         """
-        if self.requested_mode is not BluetoothScanningMode.AUTO:
+        if self.requested_mode is not BluetoothScanningMode.AUTO or self._moved_to:
             return False
         if not math.isfinite(duration) or duration <= 0.0:
             _LOGGER.warning(
