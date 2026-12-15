@@ -3326,6 +3326,12 @@ async def test_watchdog_does_not_restart_when_adapter_moved() -> None:
         ):
             async_fire_time_changed(utcnow() + SCANNER_WATCHDOG_INTERVAL)
             await asyncio.sleep(0)
+            assert len(mock_recover_adapter.mock_calls) == 1
+
+            # The watchdog is stopped, so a later interval does not reset the
+            # adapter again under its new name.
+            async_fire_time_changed(utcnow() + SCANNER_WATCHDOG_INTERVAL * 3)
+            await asyncio.sleep(0)
 
         assert len(mock_recover_adapter.mock_calls) == 1
         assert called_start == 1

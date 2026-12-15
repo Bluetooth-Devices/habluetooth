@@ -430,7 +430,13 @@ class BluetoothManager:
         Called when a reset finds a scanner's adapter under a new name.
 
         Subclasses should replace the scanner with one for new_adapter.
+        The scanner stays stopped until then. Must not raise.
         """
+        _LOGGER.warning(
+            "%s: adapter moved to %s; nothing replaces the scanner",
+            scanner.name,
+            new_adapter,
+        )
 
     def async_scanner_count(self, connectable: bool = True) -> int:
         """Return the number of scanners."""
