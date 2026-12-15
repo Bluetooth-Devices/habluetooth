@@ -3226,6 +3226,7 @@ async def test_reset_reports_adapter_moved(
     set_manager(manager)
     try:
         scanner = HaScanner(BluetoothScanningMode.ACTIVE, "hci0", "AA:BB:CC:DD:EE:FF")
+        manager._side_channel_scanners[0] = scanner
         with (
             patch.object(
                 manager, "async_adapter_moved", wraps=manager.async_adapter_moved
@@ -3236,14 +3237,64 @@ async def test_reset_reports_adapter_moved(
             ),
         ):
             moved = await scanner._async_reset_adapter(False)
+        side_channel = dict(manager._side_channel_scanners)
     finally:
         set_manager(original_manager)
 
     assert moved is (moved_to is not None)
     if moved_to is None:
         mock_adapter_moved.assert_not_called()
+        assert side_channel == {0: scanner}
     else:
         mock_adapter_moved.assert_called_once_with(scanner, moved_to)
+        # Another controller can take hci0; its adverts must not reach this scanner.
+        assert side_channel == {}
+
+
+@pytest.mark.asyncio
+async def test_adapter_moved_hook_error_is_logged(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """Test an error from the move hook is logged, not raised into recovery."""
+    original_manager = get_manager()
+    manager = PatchableBluetoothManager(FakeBluetoothAdapters(), BleakSlotManager())
+    set_manager(manager)
+    try:
+        scanner = HaScanner(BluetoothScanningMode.ACTIVE, "hci0", "AA:BB:CC:DD:EE:FF")
+        with (
+            patch.object(
+                manager, "async_adapter_moved", side_effect=RuntimeError("boom")
+            ),
+            patch(
+                "habluetooth.scanner_bleak.async_reset_adapter",
+                AsyncMock(return_value=AdapterRecoveryResult(True, "hci1")),
+            ),
+        ):
+            assert await scanner._async_reset_adapter(False) is True
+    finally:
+        set_manager(original_manager)
+
+    assert "error replacing scanner after adapter move" in caplog.text
+
+
+@pytest.mark.asyncio
+async def test_moved_scanner_refuses_to_start() -> None:
+    """Test no path restarts a scanner on the name its adapter moved away from."""
+    scanner = HaScanner(BluetoothScanningMode.ACTIVE, "hci0", "AA:BB:CC:DD:EE:FF")
+    scanner.async_setup()
+    with patch(
+        "habluetooth.scanner_bleak.async_reset_adapter",
+        AsyncMock(return_value=AdapterRecoveryResult(True, "hci1")),
+    ):
+        assert await scanner._async_reset_adapter(False) is True
+
+    with (
+        patch("habluetooth.scanner_bleak.OriginalBleakScanner") as mock_scanner,
+        pytest.raises(ScannerStartError, match=r"moved to a new name \(hci1\)"),
+    ):
+        await scanner.async_start()
+    mock_scanner.assert_not_called()
+    await scanner.async_stop()
 
 
 @pytest.mark.asyncio

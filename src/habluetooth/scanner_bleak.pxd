@@ -22,6 +22,7 @@ cdef class HaScanner(BaseHaScanner):
     cdef public object _scan_mode_override
     cdef public object _active_window_handle
     cdef public double _active_window_end
+    cdef public object _moved_to
 
     @cython.locals(service_info=BluetoothServiceInfoBleak)
     cpdef void _async_detection_callback(

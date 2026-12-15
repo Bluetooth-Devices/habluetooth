@@ -226,6 +226,7 @@ class HaScanner(BaseHaScanner):
         "_active_window_end",
         "_active_window_handle",
         "_background_tasks",
+        "_moved_to",
         "_scan_mode_override",
         "_start_future",
         "_start_stop_lock",
@@ -256,6 +257,9 @@ class HaScanner(BaseHaScanner):
         self._scan_mode_override: BluetoothScanningMode | None = None
         self._active_window_handle: asyncio.TimerHandle | None = None
         self._active_window_end: float = 0.0
+        # Set once a reset finds the adapter under a new name; the old name
+        # may now belong to another adapter, so this scanner never starts again.
+        self._moved_to: str | None = None
 
     def _create_background_task(self, coro: Coroutine[Any, Any, None]) -> None:
         """Create a background task and add it to the background tasks set."""
@@ -357,6 +361,8 @@ class HaScanner(BaseHaScanner):
 
     async def _async_start(self) -> None:
         """Start bluetooth scanner under the lock."""
+        if self._moved_to:
+            self._raise_for_adapter_moved(None)
         for attempt in range(1, START_ATTEMPTS + 1):
             if await self._async_start_attempt(attempt):
                 # Everything is fine, break out of the loop
@@ -568,10 +574,10 @@ class HaScanner(BaseHaScanner):
         msg = f"{self.name}: Starting bluetooth scanner aborted"
         raise ScannerStartError(msg) from ex
 
-    def _raise_for_adapter_moved(self, ex: BaseException) -> None:
+    def _raise_for_adapter_moved(self, ex: BaseException | None) -> None:
         msg = (
-            f"{self.name}: Bluetooth adapter has moved to a new name; "
-            "not retrying the old name"
+            f"{self.name}: Bluetooth adapter has moved to a new name "
+            f"({self._moved_to}); not retrying the old name"
         )
         raise ScannerStartError(msg) from ex
 
@@ -698,9 +704,21 @@ class HaScanner(BaseHaScanner):
         # new name while the reset itself reports failure.
         if (new_adapter := result.hci_name) and new_adapter != self.adapter:
             _LOGGER.info("%s: adapter has moved to %s", self.name, new_adapter)
+            self._moved_to = new_adapter
             # Resetting by MAC again would hit the adapter under its new name.
             self._async_stop_scanner_watchdog()
-            self._manager.async_adapter_moved(self, new_adapter)
+            manager = self._manager
+            side_channel = manager._side_channel_scanners
+            if (idx := self.adapter_idx) is not None and side_channel.get(idx) is self:
+                # Another controller can take the old index before this
+                # scanner is unregistered.
+                del side_channel[idx]
+            try:
+                manager.async_adapter_moved(self, new_adapter)
+            except Exception:
+                _LOGGER.exception(
+                    "%s: error replacing scanner after adapter move", self.name
+                )
             return True
         return False
 

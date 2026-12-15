@@ -430,7 +430,7 @@ class BluetoothManager:
         Called when a reset finds a scanner's adapter under a new name.
 
         Subclasses should replace the scanner with one for new_adapter.
-        The scanner stays stopped until then. Must not raise.
+        The scanner stays stopped and refuses to start until then.
         """
         _LOGGER.warning(
             "%s: adapter moved to %s; nothing replaces the scanner",
