@@ -226,6 +226,7 @@ class HaScanner(BaseHaScanner):
         "_active_window_end",
         "_active_window_handle",
         "_background_tasks",
+        "_moved_to",
         "_scan_mode_override",
         "_start_future",
         "_start_stop_lock",
@@ -256,6 +257,9 @@ class HaScanner(BaseHaScanner):
         self._scan_mode_override: BluetoothScanningMode | None = None
         self._active_window_handle: asyncio.TimerHandle | None = None
         self._active_window_end: float = 0.0
+        # Set once a reset finds the adapter under a new name; the old name
+        # may now belong to another adapter, so this scanner never starts again.
+        self._moved_to: str | None = None
 
     def _create_background_task(self, coro: Coroutine[Any, Any, None]) -> None:
         """Create a background task and add it to the background tasks set."""
@@ -357,6 +361,8 @@ class HaScanner(BaseHaScanner):
 
     async def _async_start(self) -> None:
         """Start bluetooth scanner under the lock."""
+        if self._moved_to:
+            self._raise_for_adapter_moved(None)
         for attempt in range(1, START_ATTEMPTS + 1):
             if await self._async_start_attempt(attempt):
                 # Everything is fine, break out of the loop
@@ -455,8 +461,8 @@ class HaScanner(BaseHaScanner):
             self._raise_for_file_not_found_error(ex)
         except TimeoutError as ex:
             await self._async_stop_scanner()
-            if attempt == 2:
-                await self._async_reset_adapter(False)
+            if attempt == 2 and await self._async_reset_adapter(False):
+                self._raise_for_adapter_moved(ex)
             if attempt < START_ATTEMPTS:
                 self._log_start_timeout(attempt)
                 return False
@@ -473,7 +479,8 @@ class HaScanner(BaseHaScanner):
                 # If discovery is stuck on, try to force stop it
                 await self._async_force_stop_discovery()
             if attempt == 2 and _error_indicates_reset_needed(error_str):
-                await self._async_reset_adapter(False)
+                if await self._async_reset_adapter(False):
+                    self._raise_for_adapter_moved(ex)
             elif (
                 attempt != START_ATTEMPTS
                 and _error_indicates_wait_for_adapter_to_init(error_str)
@@ -567,6 +574,13 @@ class HaScanner(BaseHaScanner):
         msg = f"{self.name}: Starting bluetooth scanner aborted"
         raise ScannerStartError(msg) from ex
 
+    def _raise_for_adapter_moved(self, ex: BaseException | None) -> None:
+        msg = (
+            f"{self.name}: Bluetooth adapter has moved to a new name "
+            f"({self._moved_to}); not retrying the old name"
+        )
+        raise ScannerStartError(msg) from ex
+
     def _raise_for_file_not_found_error(self, ex: FileNotFoundError) -> None:
         _LOGGER.debug(
             "%s: FileNotFoundError while starting bluetooth: %s",
@@ -657,6 +671,9 @@ class HaScanner(BaseHaScanner):
     async def _async_restart_scanner(self) -> None:
         """Restart the scanner."""
         async with self._start_stop_lock:
+            if self._moved_to:
+                # Queued before another task found the move.
+                return
             # Stop the scanner but not the watchdog
             # since we want to try again later if it's still quiet
             await self._async_stop_scanner()
@@ -666,8 +683,10 @@ class HaScanner(BaseHaScanner):
             if (
                 self._start_time == self._last_detection
                 or self.time_since_last_detection() > SCANNER_WATCHDOG_MULTIPLE
-            ):
-                await self._async_reset_adapter(True)
+            ) and await self._async_reset_adapter(True):
+                # The old name is gone or belongs to another adapter now;
+                # the manager replaces this scanner.
+                return
             try:
                 await self._async_start()
             except ScannerStartError:
@@ -676,14 +695,39 @@ class HaScanner(BaseHaScanner):
                     self.name,
                 )
 
-    async def _async_reset_adapter(self, gone_silent: bool) -> None:
-        """Reset the adapter."""
+    async def _async_reset_adapter(self, gone_silent: bool) -> bool:
+        """Reset the adapter and return whether it moved to a new name."""
         # There is currently nothing the user can do to fix this
         # so we log at debug level. If we later come up with a repair
         # strategy, we will change this to raise a repair issue as well.
         _LOGGER.debug("%s: adapter stopped responding; executing reset", self.name)
         result = await async_reset_adapter(self.adapter, self.mac_address, gone_silent)
         _LOGGER.debug("%s: adapter reset result: %s", self.name, result)
+        # Checked even when the reset failed: the adapter can be up under a
+        # new name while the reset itself reports failure.
+        if (new_adapter := result.hci_name) and new_adapter != self.adapter:
+            _LOGGER.info("%s: adapter has moved to %s", self.name, new_adapter)
+            self._moved_to = new_adapter
+            # An advertisement during the reset may have set it again.
+            self.scanning = False
+            # Callers hold the start/stop lock.
+            self._clear_active_window_state()
+            # Resetting by MAC again would hit the adapter under its new name.
+            self._async_stop_scanner_watchdog()
+            manager = self._manager
+            side_channel = manager._side_channel_scanners
+            if (idx := self.adapter_idx) is not None and side_channel.get(idx) is self:
+                # Another controller can take the old index before this
+                # scanner is unregistered.
+                del side_channel[idx]
+            try:
+                manager.async_adapter_moved(self, new_adapter)
+            except Exception:
+                _LOGGER.exception(
+                    "%s: error replacing scanner after adapter move", self.name
+                )
+            return True
+        return False
 
     async def async_stop(self) -> None:
         """Stop bluetooth scanner."""
@@ -764,6 +808,9 @@ class HaScanner(BaseHaScanner):
             self._arm_active_window_timer_if_extends(duration)
             return True
         async with self._start_stop_lock:
+            if self._moved_to:
+                # Checked under the lock to catch requests queued during the reset.
+                return False
             self._scan_mode_override = BluetoothScanningMode.ACTIVE
             # If the scanner is still ACTIVE here, the end-of-window task
             # for the previous timer is queued but hasn't run yet (it
