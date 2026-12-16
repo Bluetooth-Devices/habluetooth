@@ -3300,15 +3300,25 @@ async def test_moved_scanner_refuses_to_start() -> None:
 
 
 @pytest.mark.asyncio
+@pytest.mark.usefixtures("force_linux_scanner_mode")
 async def test_moved_scanner_skips_restart_and_active_window() -> None:
     """Test queued watchdog restarts and active windows skip a moved scanner."""
     scanner = HaScanner(BluetoothScanningMode.AUTO, "hci0", "AA:BB:CC:DD:EE:FF")
     scanner.async_setup()
+    # Mid active window: the radio is still reported ACTIVE after the stop.
+    scanner.set_current_mode(BluetoothScanningMode.ACTIVE)
     with patch(
         "habluetooth.scanner_bleak.async_reset_adapter",
         AsyncMock(return_value=AdapterRecoveryResult(True, "hci1")),
     ) as mock_reset:
-        assert await scanner._async_reset_adapter(False) is True
+        async with scanner._start_stop_lock:
+            # Queued on the lock before the reset finds the move.
+            queued_request = asyncio.create_task(
+                scanner.async_request_active_window(5.0)
+            )
+            await asyncio.sleep(0)
+            assert await scanner._async_reset_adapter(False) is True
+        assert await queued_request is False
         await scanner._async_restart_scanner()
     assert mock_reset.await_count == 1
     assert await scanner.async_request_active_window(5.0) is False

@@ -710,6 +710,8 @@ class HaScanner(BaseHaScanner):
             self._moved_to = new_adapter
             # An advertisement during the reset may have set it again.
             self.scanning = False
+            # Callers hold the start/stop lock.
+            self._clear_active_window_state()
             # Resetting by MAC again would hit the adapter under its new name.
             self._async_stop_scanner_watchdog()
             manager = self._manager
@@ -789,7 +791,7 @@ class HaScanner(BaseHaScanner):
         comparison; the scheduler clamps before calling but other
         callers (subclasses, tests) may not.
         """
-        if self.requested_mode is not BluetoothScanningMode.AUTO or self._moved_to:
+        if self.requested_mode is not BluetoothScanningMode.AUTO:
             return False
         if not math.isfinite(duration) or duration <= 0.0:
             _LOGGER.warning(
@@ -806,6 +808,9 @@ class HaScanner(BaseHaScanner):
             self._arm_active_window_timer_if_extends(duration)
             return True
         async with self._start_stop_lock:
+            if self._moved_to:
+                # Checked under the lock to catch requests queued during the reset.
+                return False
             self._scan_mode_override = BluetoothScanningMode.ACTIVE
             # If the scanner is still ACTIVE here, the end-of-window task
             # for the previous timer is queued but hasn't run yet (it
