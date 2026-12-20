@@ -4975,6 +4975,40 @@ async def test_first_connectable_path_behind_connectable_owner_after_sweep(
 
 @pytest.mark.asyncio
 @pytest.mark.usefixtures("enable_bluetooth")
+async def test_first_connectable_path_announced_when_bleak_callback_cancels_itself(
+    register_hci0_scanner: None,
+    register_non_connectable_scanner: None,
+) -> None:
+    """A bleak callback that cancels itself does not stop the announcement."""
+    manager = get_manager()
+    address = "44:44:33:11:23:51"
+    start = time.monotonic()
+    discovered: list[BluetoothServiceInfoBleak] = []
+    manager._subclass_discover_info = Mock(side_effect=discovered.append)
+    calls: list[str] = []
+    cancels: list[Callable[[], None]] = []
+
+    def _cancel_itself(device: BLEDevice, _adv: AdvertisementData) -> None:
+        calls.append("cancels itself")
+        cancels.pop()()
+
+    cancels.append(manager.async_register_bleak_callback(_cancel_itself, {}))
+    cancel_other = manager.async_register_bleak_callback(
+        lambda device, _adv: calls.append("other"), {}
+    )
+
+    _inject_static_payload(
+        address, -74, start, NON_CONNECTABLE_REMOTE_SOURCE_ADDRESS, False
+    )
+    _inject_static_payload(address, -72, start + 0.1, HCI0_SOURCE_ADDRESS, True)
+
+    assert sorted(calls) == ["cancels itself", "other"]
+    assert [info.connectable for info in discovered] == [False, True]
+    cancel_other()
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("enable_bluetooth")
 async def test_first_connectable_path_second_connectable_scanner_not_announced(
     register_hci0_scanner: None,
     register_hci1_scanner: None,

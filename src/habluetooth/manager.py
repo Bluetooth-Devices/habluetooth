@@ -832,7 +832,9 @@ class BluetoothManager:
         """Dispatch a connectable advertisement to bleak callbacks and discovery."""
         if self._bleak_callbacks:
             advertisement_data = service_info._advertisement_internal()
-            for bleak_callback in self._bleak_callbacks:
+            # Copy the callbacks, because one may cancel itself while it runs
+            # and this announcement is not repeated
+            for bleak_callback in tuple(self._bleak_callbacks):
                 _dispatch_bleak_callback(
                     bleak_callback, service_info.device, advertisement_data
                 )
