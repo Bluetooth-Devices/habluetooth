@@ -824,26 +824,12 @@ class BluetoothManager:
             self._connectable_history[service_info.address] = service_info
             return
         self._connectable_history[service_info.address] = service_info
-        if self._bleak_callbacks:
-            advertisement_data = service_info._advertisement_internal()
-            for bleak_callback in self._bleak_callbacks:
-                _dispatch_bleak_callback(
-                    bleak_callback, service_info.device, advertisement_data
-                )
-        self._subclass_discover_info(service_info)
+        self._async_dispatch_connectable(service_info)
 
-    def _async_announce_connectable_path(
-        self, owner_info: BluetoothServiceInfoBleak
+    def _async_dispatch_connectable(
+        self, service_info: BluetoothServiceInfoBleak
     ) -> None:
-        """
-        Announce the owner's advertisement as connectable.
-
-        Called when a held advertisement opens the first connectable path.
-        Later identical advertisements skip notification, so without this
-        connectable callbacks and discovery never hear about the device. The
-        owner's advertisement is sent, since the held one may be out of order.
-        """
-        service_info = owner_info._as_connectable()
+        """Dispatch a connectable advertisement to bleak callbacks and discovery."""
         if self._bleak_callbacks:
             advertisement_data = service_info._advertisement_internal()
             for bleak_callback in self._bleak_callbacks:
@@ -1589,9 +1575,12 @@ class BluetoothManager:
 
                 self._connectable_history[service_info.address] = service_info
                 if old_connectable_service_info is None:
-                    # The first connectable path: later identical advertisements
-                    # return before any dispatch, so it's announced here
-                    self._async_announce_connectable_path(old_service_info)
+                    # The first connectable path is announced here, since later
+                    # identical advertisements return before any dispatch. The
+                    # held advertisement lost arbitration, so the owner's one,
+                    # which discovery already received, is sent as connectable,
+                    # like the promotion of a non-connectable owner further down
+                    self._async_dispatch_connectable(old_service_info._as_connectable())
 
             return
 
