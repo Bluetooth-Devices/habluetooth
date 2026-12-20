@@ -177,6 +177,15 @@ cdef class BluetoothManager:
         double new_rssi
     )
 
+    @cython.locals(
+        service_info=BluetoothServiceInfoBleak,
+        bleak_callback=BleakCallback,
+    )
+    cdef void _async_announce_connectable_path(
+        self,
+        BluetoothServiceInfoBleak owner_info
+    )
+
     cdef bint _should_keep_previous_adv(
         self,
         BluetoothServiceInfoBleak old_info,
