@@ -1575,11 +1575,13 @@ class BluetoothManager:
 
                 self._connectable_history[service_info.address] = service_info
                 if old_connectable_service_info is None:
-                    # The first connectable path is announced here, since later
-                    # identical advertisements return before any dispatch. The
-                    # held advertisement lost arbitration, so the owner's one,
-                    # which discovery already received, is sent as connectable,
-                    # like the promotion of a non-connectable owner further down
+                    # Announce the first connectable path here, since later
+                    # identical advertisements return before any dispatch. Send
+                    # the owner's advertisement, because the held one lost
+                    # arbitration. The event-driven copy sends the held one,
+                    # because the latest event shows it is current. The owner
+                    # can be connectable too, once the unavailable check has
+                    # dropped its connectable history
                     self._async_dispatch_connectable(old_service_info._as_connectable())
 
             return

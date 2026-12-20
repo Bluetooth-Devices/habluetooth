@@ -4932,6 +4932,49 @@ async def test_first_connectable_path_is_announced_again_after_sweep(
 
 @pytest.mark.asyncio
 @pytest.mark.usefixtures("enable_bluetooth")
+async def test_first_connectable_path_behind_connectable_owner_after_sweep(
+    register_hci0_scanner: None,
+    register_hci1_scanner: None,
+) -> None:
+    """
+    A held advertisement restores the connectable path behind a connectable owner.
+
+    The unavailable sweep drops the connectable path while the owner keeps all
+    history. A second connectable scanner is not strong enough to take over, so
+    its advertisement is held and the owner's is announced again.
+    """
+    manager = get_manager()
+    address = "44:44:33:11:23:4f"
+    start = monotonic_time_coarse()
+    discovered: list[BluetoothServiceInfoBleak] = []
+    manager._subclass_discover_info = Mock(side_effect=discovered.append)
+    unavailable: list[BluetoothServiceInfoBleak] = []
+    cancel = manager.async_track_unavailable(unavailable.append, address, True)
+
+    _inject_static_payload(address, -74, start, HCI0_SOURCE_ADDRESS, True)
+    # The fake scanners report no discovered addresses, so the sweep drops the
+    # connectable path. The owner was heard just now and stays in all history.
+    manager._async_check_unavailable()
+    assert len(unavailable) == 1
+    assert manager.async_last_service_info(address, True) is None
+    for offset in (0.1, 0.2):
+        _inject_static_payload(address, -72, start + offset, HCI1_SOURCE_ADDRESS, True)
+
+    owner = manager.async_last_service_info(address, False)
+    assert owner is not None
+    assert owner.source == HCI0_SOURCE_ADDRESS
+    held = manager.async_last_service_info(address, True)
+    assert held is not None
+    assert held.source == HCI1_SOURCE_ADDRESS
+    assert [(info.source, info.connectable) for info in discovered] == [
+        (HCI0_SOURCE_ADDRESS, True),
+        (HCI0_SOURCE_ADDRESS, True),
+    ]
+    cancel()
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("enable_bluetooth")
 async def test_first_connectable_path_second_connectable_scanner_not_announced(
     register_hci0_scanner: None,
     register_hci1_scanner: None,
