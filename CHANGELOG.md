@@ -1,5 +1,13 @@
 # Changelog
 
+## v10.0.0 (2026-12-20)
+
+### Features
+
+
+- Report an adapter that moved to a new name after a reset ([`5679b2a`](https://github.com/Bluetooth-Devices/habluetooth/commit/5679b2ad83056a58906f259380cbe364b7ff8e82))
+
+
 ## v9.0.0 (2026-12-14)
 
 ### Bug fixes
