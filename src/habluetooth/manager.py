@@ -1327,7 +1327,7 @@ class BluetoothManager:
         self._scanner_adv_received(service_info)
 
     def _scanner_adv_received(  # noqa: C901
-        self, service_info: BluetoothServiceInfoBleak
+        self, service_info: BluetoothServiceInfoBleak, rssi_only: bool = False
     ) -> None:
         """
         Handle a new advertisement from any scanner (internal cdef path).
@@ -1611,21 +1611,23 @@ class BluetoothManager:
         auto_scheduler.on_advertisement(service_info)
 
         # Track advertisement intervals to determine when we need to
-        # switch adapters or mark a device as unavailable
-        if (
-            (
-                last_source := self._advertisement_tracker.sources.get(
-                    service_info.address
+        # switch adapters or mark a device as unavailable. An RSSI-only
+        # update was not heard over the air, so it says nothing about them.
+        if not rssi_only:
+            if (
+                (
+                    last_source := self._advertisement_tracker.sources.get(
+                        service_info.address
+                    )
                 )
-            )
-            is not None
-            and last_source is not service_info.source
-            and last_source != service_info.source
-        ):
-            # Source changed, remove the old address from the tracker
-            self._advertisement_tracker.async_remove_address(service_info.address)
-        if service_info.address not in self._advertisement_tracker.intervals:
-            self._advertisement_tracker.async_collect(service_info)
+                is not None
+                and last_source is not service_info.source
+                and last_source != service_info.source
+            ):
+                # Source changed, remove the old address from the tracker
+                self._advertisement_tracker.async_remove_address(service_info.address)
+            if service_info.address not in self._advertisement_tracker.intervals:
+                self._advertisement_tracker.async_collect(service_info)
 
         # If the advertisement data is the same as the last time we saw it, we
         # don't need to do anything else unless its connectable and we are missing

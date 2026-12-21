@@ -2098,3 +2098,68 @@ async def test_expired_and_cleared_devices_drop_fresh_data() -> None:
             scanner._async_expire_devices()
         assert _ROTATING_ADDRESS not in scanner._previous_service_info
         assert _ROTATING_ADDRESS not in scanner._fresh_advertisement_data
+
+
+_TX_POWER_PACKET = _CORRUPT_PACKET + b"\x02\x0a\x04"
+
+
+@pytest.mark.usefixtures("enable_bluetooth")
+@pytest.mark.asyncio
+async def test_rssi_only_packet_updates_only_the_rssi() -> None:
+    """A packet without data updates the RSSI and keeps everything else."""
+    with _registered_scanner() as scanner:
+        scanner.inject_raw_advertisement(_ROTATING_ADDRESS, -60, _TX_POWER_PACKET, 1.0)
+        info = scanner._previous_service_info[_ROTATING_ADDRESS]
+        assert info.tx_power == 4
+        last_detection = scanner._last_detection
+
+        scanner.inject_raw_advertisement(_ROTATING_ADDRESS, -85, b"", 31.0)
+        new_info = scanner._previous_service_info[_ROTATING_ADDRESS]
+        assert new_info.rssi == -85
+        assert new_info.time == 31.0
+        assert new_info.raw is info.raw
+        assert new_info.tx_power == 4
+        assert new_info.manufacturer_data is info.manufacturer_data
+        assert new_info.service_data is info.service_data
+        assert new_info.service_uuids is info.service_uuids
+        assert new_info.device is info.device
+        # Nothing was heard over the air.
+        assert scanner._last_detection == last_detection
+        # The manager has the new RSSI too.
+        assert get_manager()._all_history[_ROTATING_ADDRESS].rssi == -85
+
+
+@pytest.mark.usefixtures("enable_bluetooth")
+@pytest.mark.asyncio
+async def test_rssi_only_packet_for_an_unknown_device_is_ignored() -> None:
+    """There is no record to attach an RSSI to."""
+    with _registered_scanner() as scanner:
+        _send(scanner, b"", rssi=-85)
+        assert _ROTATING_ADDRESS not in scanner._previous_service_info
+        assert _ROTATING_ADDRESS not in get_manager()._all_history
+
+
+@pytest.mark.usefixtures("enable_bluetooth")
+@pytest.mark.asyncio
+async def test_rssi_only_packets_keep_the_data_through_rotations() -> None:
+    """A device that stops advertising while connected keeps its data."""
+    with _registered_scanner() as scanner:
+        _send(scanner, _TX_POWER_PACKET)
+        for _ in range(3):
+            _send(scanner, b"", rssi=-85)
+            _rotate(scanner)
+        assert _merged_keys(scanner) == _CORRUPT_KEYS
+        assert scanner._previous_service_info[_ROTATING_ADDRESS].tx_power == 4
+
+
+@pytest.mark.usefixtures("enable_bluetooth")
+@pytest.mark.asyncio
+async def test_rssi_only_packets_skip_the_interval_tracker() -> None:
+    """RSSI reads are not advertisements, so they say nothing about the interval."""
+    tracker = get_manager()._advertisement_tracker
+    with _registered_scanner() as scanner:
+        scanner.inject_raw_advertisement(_ROTATING_ADDRESS, -60, _CLEAN_PACKET, 1.0)
+        for i in range(2, 40):
+            scanner.inject_raw_advertisement(_ROTATING_ADDRESS, -85, b"", i * 30.0)
+        assert tracker._timings[_ROTATING_ADDRESS] == [1.0]
+        assert _ROTATING_ADDRESS not in tracker.intervals

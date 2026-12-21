@@ -687,6 +687,15 @@ class BaseHaScanner:
         details: dict[str, Any],
         advertisement_monotonic_time: _float,
     ) -> None:
+        if not raw:
+            # A packet without data carries only an RSSI. A proxy sends one
+            # for a device it holds a connection to, since many devices stop
+            # advertising while connected. Nothing was heard over the air, so
+            # the scanner's last detection and the advertising interval stay
+            # as they are. A device without a record has nothing to update.
+            if (prev_info := self._previous_service_info.get(address)) is not None:
+                self._async_on_rssi(prev_info, rssi, advertisement_monotonic_time)
+            return
         if (
             prev_info := self._previous_service_info.get(address)
         ) is not None and prev_info.raw == raw:
@@ -724,6 +733,31 @@ class BaseHaScanner:
             advertisement_monotonic_time,
             raw,
         )
+
+    def _async_on_rssi(
+        self,
+        prev_info: BluetoothServiceInfoBleak,
+        rssi: _int,
+        monotonic_time: _float,
+    ) -> None:
+        """Update the RSSI of a known device and keep everything else."""
+        info = BluetoothServiceInfoBleak.__new__(BluetoothServiceInfoBleak)
+        info.device = prev_info.device
+        info.name = prev_info.name
+        info.manufacturer_data = prev_info.manufacturer_data
+        info.service_data = prev_info.service_data
+        info.service_uuids = prev_info.service_uuids
+        info.address = prev_info.address
+        info.rssi = rssi
+        info.source = self.source
+        info._advertisement = None
+        info.connectable = self.connectable
+        # The device is still there, so its record must not expire.
+        info.time = monotonic_time
+        info.tx_power = prev_info.tx_power
+        info.raw = prev_info.raw
+        self._previous_service_info[prev_info.address] = info
+        self._manager._scanner_adv_received(info, True)
 
     def _async_on_advertisement(
         self,

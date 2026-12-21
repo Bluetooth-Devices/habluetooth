@@ -234,7 +234,9 @@ cdef class BluetoothManager:
         new_items=dict,
         event_payloads=dict,
     )
-    cdef void _scanner_adv_received(self, BluetoothServiceInfoBleak service_info)
+    cdef void _scanner_adv_received(
+        self, BluetoothServiceInfoBleak service_info, bint rssi_only=*
+    )
 
     @cython.locals(now=double, cutoff=double, new_items=dict)
     cdef dict _new_event_items(

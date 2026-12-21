@@ -121,6 +121,14 @@ cdef class BaseHaScanner:
         double advertisement_monotonic_time
     )
 
+    @cython.locals(info=BluetoothServiceInfoBleak)
+    cdef void _async_on_rssi(
+        self,
+        BluetoothServiceInfoBleak prev_info,
+        int rssi,
+        double monotonic_time
+    )
+
     @cython.locals(
         prev_name=str,
         has_manufacturer_data=bint,
