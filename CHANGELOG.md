@@ -1,5 +1,13 @@
 # Changelog
 
+## v10.0.1 (2026-12-21)
+
+### Bug fixes
+
+
+- Announce the first connectable path behind a non-connectable owner ([`f3b7d45`](https://github.com/Bluetooth-Devices/habluetooth/commit/f3b7d45444a20f17037c234c8c4694b734f4a3fa))
+
+
 ## v10.0.0 (2026-12-20)
 
 ### Features
