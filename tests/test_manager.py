@@ -4694,6 +4694,420 @@ async def test_connectable_adv_still_dispatches_to_bleak_callbacks(
     assert bleak_devices == [device]
 
 
+def _inject_static_payload(
+    address: str,
+    rssi: int,
+    time: float,
+    source: str,
+    connectable: bool,
+    payload: bytes = b"\x01",
+) -> None:
+    """Inject one advertisement of a device that keeps sending the same payload."""
+    inject_advertisement_with_time_and_source_connectable(
+        generate_ble_device(address, "static"),
+        generate_advertisement_data(
+            local_name="static",
+            service_uuids=[],
+            manufacturer_data={1: payload},
+            rssi=rssi,
+        ),
+        time,
+        source,
+        connectable,
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("enable_bluetooth")
+@pytest.mark.parametrize("clear_history", [True, False])
+async def test_first_connectable_path_behind_non_connectable_owner_is_announced(
+    register_hci0_scanner: None,
+    register_non_connectable_scanner: None,
+    clear_history: bool,
+) -> None:
+    """
+    A first connectable path is announced while a non-connectable scanner owns.
+
+    The non-connectable scanner hears the device first and keeps ownership, since
+    the connectable scanner is not strong enough to take over. The payload never
+    changes, so every later advertisement is skipped as a repeat. The first
+    connectable advertisement is the only chance to tell connectable callbacks
+    and discovery that the device can be connected to.
+    """
+    manager = get_manager()
+    address = "44:44:33:11:23:48"
+    start = time.monotonic()
+    if clear_history:
+        _inject_static_payload(address, -72, start - 2, HCI0_SOURCE_ADDRESS, True)
+        _inject_static_payload(
+            address, -74, start - 1, NON_CONNECTABLE_REMOTE_SOURCE_ADDRESS, False
+        )
+        manager.async_clear_advertisement_history(address)
+
+    discovered: list[BluetoothServiceInfoBleak] = []
+    manager._subclass_discover_info = Mock(side_effect=discovered.append)
+    bleak_devices: list[BLEDevice] = []
+    cancel = manager.async_register_bleak_callback(
+        lambda device, _adv: bleak_devices.append(device), {}
+    )
+
+    _inject_static_payload(
+        address, -74, start, NON_CONNECTABLE_REMOTE_SOURCE_ADDRESS, False
+    )
+    assert [info.connectable for info in discovered] == [False]
+    assert bleak_devices == []
+
+    # 2 dB stronger is far below the switch threshold, so the non-connectable
+    # scanner keeps ownership
+    _inject_static_payload(address, -72, start + 0.1, HCI0_SOURCE_ADDRESS, True)
+    owner = manager.async_last_service_info(address, False)
+    assert owner is not None
+    assert owner.source == NON_CONNECTABLE_REMOTE_SOURCE_ADDRESS
+    connectable_path = manager.async_last_service_info(address, True)
+    assert connectable_path is not None
+    assert connectable_path.source == HCI0_SOURCE_ADDRESS
+    assert [info.connectable for info in discovered] == [False, True]
+    assert [device.address for device in bleak_devices] == [address]
+
+    # Later repeats from either scanner are not dispatched again
+    for offset in range(1, 4):
+        _inject_static_payload(
+            address, -74, start + offset, NON_CONNECTABLE_REMOTE_SOURCE_ADDRESS, False
+        )
+        _inject_static_payload(
+            address, -72, start + offset + 0.1, HCI0_SOURCE_ADDRESS, True
+        )
+    assert len(discovered) == 2
+    assert len(bleak_devices) == 1
+    cancel()
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("enable_bluetooth")
+async def test_first_connectable_path_announcement_carries_owner_payload(
+    register_hci0_scanner: None,
+    register_non_connectable_scanner: None,
+) -> None:
+    """The first connectable path is announced with the owner's payload."""
+    manager = get_manager()
+    address = "44:44:33:11:23:49"
+    start = time.monotonic()
+    discovered: list[BluetoothServiceInfoBleak] = []
+    manager._subclass_discover_info = Mock(side_effect=discovered.append)
+
+    _inject_static_payload(
+        address, -74, start, NON_CONNECTABLE_REMOTE_SOURCE_ADDRESS, False, b"\x02"
+    )
+    # The connectable scanner delivers a late copy of an older payload, which
+    # becomes the connectable path but is not dispatched
+    _inject_static_payload(
+        address, -72, start + 0.1, HCI0_SOURCE_ADDRESS, True, b"\x01"
+    )
+    connectable_path = manager.async_last_service_info(address, True)
+    assert connectable_path is not None
+    assert connectable_path.source == HCI0_SOURCE_ADDRESS
+    assert [info.connectable for info in discovered] == [False, True]
+    announced = discovered[-1]
+    assert announced.source == NON_CONNECTABLE_REMOTE_SOURCE_ADDRESS
+    assert announced.manufacturer_data == {1: b"\x02"}
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("enable_bluetooth")
+async def test_first_connectable_path_heard_first_is_dispatched_once(
+    register_hci0_scanner: None,
+    register_non_connectable_scanner: None,
+) -> None:
+    """
+    A connectable scanner that hears the device first is dispatched once.
+
+    A non-connectable scanner hearing the same payload afterwards is held behind
+    the connectable owner and adds no second announcement.
+    """
+    manager = get_manager()
+    address = "44:44:33:11:23:4a"
+    start = time.monotonic()
+    discovered: list[BluetoothServiceInfoBleak] = []
+    manager._subclass_discover_info = Mock(side_effect=discovered.append)
+    bleak_devices: list[BLEDevice] = []
+    cancel = manager.async_register_bleak_callback(
+        lambda device, _adv: bleak_devices.append(device), {}
+    )
+
+    for offset in range(4):
+        _inject_static_payload(address, -72, start + offset, HCI0_SOURCE_ADDRESS, True)
+        _inject_static_payload(
+            address,
+            -74,
+            start + offset + 0.1,
+            NON_CONNECTABLE_REMOTE_SOURCE_ADDRESS,
+            False,
+        )
+    owner = manager.async_last_service_info(address, False)
+    assert owner is not None
+    assert owner.source == HCI0_SOURCE_ADDRESS
+    assert [info.connectable for info in discovered] == [True]
+    assert [device.address for device in bleak_devices] == [address]
+    cancel()
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("enable_bluetooth")
+async def test_first_connectable_path_survives_ownership_move(
+    register_hci0_scanner: None,
+    register_non_connectable_scanner: None,
+) -> None:
+    """
+    A connectable scanner that takes ownership later adds no second announcement.
+
+    Without the announcement the device is never dispatched as connectable, even
+    after the connectable scanner takes ownership, because the payload is the same.
+    """
+    manager = get_manager()
+    address = "44:44:33:11:23:4b"
+    start = time.monotonic()
+    discovered: list[BluetoothServiceInfoBleak] = []
+    manager._subclass_discover_info = Mock(side_effect=discovered.append)
+
+    _inject_static_payload(
+        address, -74, start, NON_CONNECTABLE_REMOTE_SOURCE_ADDRESS, False
+    )
+    _inject_static_payload(address, -72, start + 0.1, HCI0_SOURCE_ADDRESS, True)
+    owner = manager.async_last_service_info(address, False)
+    assert owner is not None
+    assert owner.source == NON_CONNECTABLE_REMOTE_SOURCE_ADDRESS
+
+    # The connectable scanner gets much stronger and takes ownership with the
+    # same payload
+    for offset in range(1, 6):
+        _inject_static_payload(
+            address, -74, start + offset, NON_CONNECTABLE_REMOTE_SOURCE_ADDRESS, False
+        )
+        _inject_static_payload(
+            address, -40, start + offset + 0.1, HCI0_SOURCE_ADDRESS, True
+        )
+    owner = manager.async_last_service_info(address, False)
+    assert owner is not None
+    assert owner.source == HCI0_SOURCE_ADDRESS
+    assert [info.connectable for info in discovered] == [False, True]
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("enable_bluetooth")
+async def test_first_connectable_path_is_announced_again_after_sweep(
+    register_hci0_scanner: None,
+    register_non_connectable_scanner: None,
+) -> None:
+    """
+    The device is announced again each time its connectable path comes back.
+
+    The unavailable sweep drops the connectable path while the non-connectable
+    owner stays, so the next held advertisement opens a first connectable path
+    again and is announced once.
+    """
+    manager = get_manager()
+    address = "44:44:33:11:23:4c"
+    start = monotonic_time_coarse()
+    discovered: list[BluetoothServiceInfoBleak] = []
+    manager._subclass_discover_info = Mock(side_effect=discovered.append)
+    unavailable: list[BluetoothServiceInfoBleak] = []
+    cancel = manager.async_track_unavailable(unavailable.append, address, True)
+
+    _inject_static_payload(
+        address, -74, start, NON_CONNECTABLE_REMOTE_SOURCE_ADDRESS, False
+    )
+    for _ in range(3):
+        _inject_static_payload(address, -72, start + 0.1, HCI0_SOURCE_ADDRESS, True)
+        _inject_static_payload(address, -72, start + 0.2, HCI0_SOURCE_ADDRESS, True)
+        assert manager.async_last_service_info(address, True) is not None
+        # The fake connectable scanner reports no discovered addresses, so the
+        # sweep drops the connectable path. The owner was heard just now and stays.
+        manager._async_check_unavailable()
+        assert manager.async_last_service_info(address, False) is not None
+        assert manager.async_last_service_info(address, True) is None
+    assert len(unavailable) == 3
+    assert [info.connectable for info in discovered] == [False, True, True, True]
+    cancel()
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("enable_bluetooth")
+async def test_first_connectable_path_behind_connectable_owner_after_sweep(
+    register_hci0_scanner: None,
+    register_hci1_scanner: None,
+) -> None:
+    """
+    A held advertisement restores the connectable path behind a connectable owner.
+
+    The unavailable sweep drops the connectable path while the owner keeps all
+    history. A second connectable scanner is not strong enough to take over, so
+    its advertisement is held and the owner's is announced again.
+    """
+    manager = get_manager()
+    address = "44:44:33:11:23:4f"
+    start = monotonic_time_coarse()
+    discovered: list[BluetoothServiceInfoBleak] = []
+    manager._subclass_discover_info = Mock(side_effect=discovered.append)
+    unavailable: list[BluetoothServiceInfoBleak] = []
+    cancel = manager.async_track_unavailable(unavailable.append, address, True)
+
+    _inject_static_payload(address, -74, start, HCI0_SOURCE_ADDRESS, True)
+    # The fake scanners report no discovered addresses, so the sweep drops the
+    # connectable path. The owner was heard just now and stays in all history.
+    manager._async_check_unavailable()
+    assert len(unavailable) == 1
+    assert manager.async_last_service_info(address, True) is None
+    for offset in (0.1, 0.2):
+        _inject_static_payload(address, -72, start + offset, HCI1_SOURCE_ADDRESS, True)
+
+    owner = manager.async_last_service_info(address, False)
+    assert owner is not None
+    assert owner.source == HCI0_SOURCE_ADDRESS
+    held = manager.async_last_service_info(address, True)
+    assert held is not None
+    assert held.source == HCI1_SOURCE_ADDRESS
+    assert [(info.source, info.connectable) for info in discovered] == [
+        (HCI0_SOURCE_ADDRESS, True),
+        (HCI0_SOURCE_ADDRESS, True),
+    ]
+    cancel()
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("enable_bluetooth")
+async def test_first_connectable_path_announced_when_bleak_callback_cancels_itself(
+    register_hci0_scanner: None,
+    register_non_connectable_scanner: None,
+) -> None:
+    """A bleak callback that cancels itself does not stop the announcement."""
+    manager = get_manager()
+    address = "44:44:33:11:23:51"
+    start = time.monotonic()
+    discovered: list[BluetoothServiceInfoBleak] = []
+    manager._subclass_discover_info = Mock(side_effect=discovered.append)
+    calls: list[str] = []
+    cancels: list[Callable[[], None]] = []
+
+    def _cancel_itself(device: BLEDevice, _adv: AdvertisementData) -> None:
+        calls.append("cancels itself")
+        cancels.pop()()
+
+    cancels.append(manager.async_register_bleak_callback(_cancel_itself, {}))
+    cancel_other = manager.async_register_bleak_callback(
+        lambda device, _adv: calls.append("other"), {}
+    )
+
+    _inject_static_payload(
+        address, -74, start, NON_CONNECTABLE_REMOTE_SOURCE_ADDRESS, False
+    )
+    _inject_static_payload(address, -72, start + 0.1, HCI0_SOURCE_ADDRESS, True)
+
+    assert sorted(calls) == ["cancels itself", "other"]
+    assert [info.connectable for info in discovered] == [False, True]
+    cancel_other()
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("enable_bluetooth")
+async def test_first_connectable_path_second_connectable_scanner_not_announced(
+    register_hci0_scanner: None,
+    register_hci1_scanner: None,
+    register_non_connectable_scanner: None,
+) -> None:
+    """A second connectable scanner hearing the held device adds no announcement."""
+    manager = get_manager()
+    address = "44:44:33:11:23:4d"
+    start = time.monotonic()
+    discovered: list[BluetoothServiceInfoBleak] = []
+    manager._subclass_discover_info = Mock(side_effect=discovered.append)
+    bleak_devices: list[BLEDevice] = []
+    cancel = manager.async_register_bleak_callback(
+        lambda device, _adv: bleak_devices.append(device), {}
+    )
+
+    _inject_static_payload(
+        address, -74, start, NON_CONNECTABLE_REMOTE_SOURCE_ADDRESS, False
+    )
+    _inject_static_payload(address, -72, start + 0.1, HCI0_SOURCE_ADDRESS, True)
+    for offset in range(3):
+        _inject_static_payload(
+            address, -73, start + offset + 0.2, HCI1_SOURCE_ADDRESS, True
+        )
+    owner = manager.async_last_service_info(address, False)
+    assert owner is not None
+    assert owner.source == NON_CONNECTABLE_REMOTE_SOURCE_ADDRESS
+    assert [info.connectable for info in discovered] == [False, True]
+    assert [device.address for device in bleak_devices] == [address]
+    cancel()
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("enable_bluetooth")
+async def test_first_connectable_path_announcement_uses_owner_service_uuids(
+    register_hci0_scanner: None,
+    register_non_connectable_scanner: None,
+) -> None:
+    """
+    The announcement carries the owner's service UUIDs, not the held copy's.
+
+    A bleak callback filtered on a UUID that only the connectable scanner's copy
+    carries is not called. This is a known limit, shared with the promotion of a
+    non-connectable owner's advertisements to connectable.
+    """
+    manager = get_manager()
+    address = "44:44:33:11:23:4e"
+    uuid = "0000fe95-0000-1000-8000-00805f9b34fb"
+    start = time.monotonic()
+    discovered: list[BluetoothServiceInfoBleak] = []
+    manager._subclass_discover_info = Mock(side_effect=discovered.append)
+    unfiltered: list[BLEDevice] = []
+    cancel_unfiltered = manager.async_register_bleak_callback(
+        lambda device, _adv: unfiltered.append(device), {}
+    )
+    filtered: list[BLEDevice] = []
+    cancel_filtered = manager.async_register_bleak_callback(
+        lambda device, _adv: filtered.append(device), {"UUIDs": {uuid}}
+    )
+    device = generate_ble_device(address, "static")
+
+    # A passive non-connectable scanner gets no scan response, so no UUID
+    inject_advertisement_with_time_and_source_connectable(
+        device,
+        generate_advertisement_data(
+            local_name="static",
+            service_uuids=[],
+            manufacturer_data={1: b"\x01"},
+            rssi=-74,
+        ),
+        start,
+        NON_CONNECTABLE_REMOTE_SOURCE_ADDRESS,
+        False,
+    )
+    # An active connectable scanner merges in a scan response with the UUID
+    for offset in range(3):
+        inject_advertisement_with_time_and_source_connectable(
+            device,
+            generate_advertisement_data(
+                local_name="static",
+                service_uuids=[uuid],
+                manufacturer_data={1: b"\x01"},
+                rssi=-72,
+            ),
+            start + offset + 0.1,
+            HCI0_SOURCE_ADDRESS,
+            True,
+        )
+    owner = manager.async_last_service_info(address, False)
+    assert owner is not None
+    assert owner.source == NON_CONNECTABLE_REMOTE_SOURCE_ADDRESS
+    assert [info.connectable for info in discovered] == [False, True]
+    assert discovered[-1].service_uuids == []
+    assert [device.address for device in unfiltered] == [address]
+    assert filtered == []
+    cancel_filtered()
+    cancel_unfiltered()
+
+
 @pytest.mark.asyncio
 @pytest.mark.usefixtures("enable_bluetooth")
 async def test_async_register_advertisement_callback(

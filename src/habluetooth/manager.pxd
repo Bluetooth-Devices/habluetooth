@@ -165,7 +165,7 @@ cdef class BluetoothManager:
         BluetoothServiceInfoBleak new_info
     )
 
-    @cython.locals(bleak_callback=BleakCallback, old_rank=int)
+    @cython.locals(old_rank=int)
     cdef void _async_connectable_event_copy(
         self,
         BluetoothServiceInfoBleak service_info,
@@ -175,6 +175,12 @@ cdef class BluetoothManager:
         int event_rank,
         dict smoothed,
         double new_rssi
+    )
+
+    @cython.locals(bleak_callback=BleakCallback)
+    cdef void _async_dispatch_connectable(
+        self,
+        BluetoothServiceInfoBleak service_info
     )
 
     cdef bint _should_keep_previous_adv(
