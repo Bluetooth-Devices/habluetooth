@@ -42,7 +42,7 @@ bluetooth-adapters = ">=2.4.0"
 bluetooth-auto-recovery = ">=1.7.1"
 async-interrupt = ">=1.1.1"
 dbus-fast = { version = ">=5.2.0", markers = "platform_system == 'Linux'" }
-btsocket = ">=0.3.0"
+btsocket = ">=0.3.1"
 
 [tool.poetry.group.dev.dependencies]
 pytest = ">=9.2.0,<10"
