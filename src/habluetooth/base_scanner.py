@@ -688,11 +688,8 @@ class BaseHaScanner:
         advertisement_monotonic_time: _float,
     ) -> None:
         if not raw:
-            # A packet without data carries only an RSSI. A proxy sends one
-            # for a device it holds a connection to, since many devices stop
-            # advertising while connected. Nothing was heard over the air, so
-            # the scanner's last detection and the advertising interval stay
-            # as they are. A device without a record has nothing to update.
+            # A proxy sends a packet without data to update the RSSI of a
+            # device it is connected to.
             if (prev_info := self._previous_service_info.get(address)) is not None:
                 self._async_on_rssi(prev_info, rssi, advertisement_monotonic_time)
             return
@@ -740,7 +737,12 @@ class BaseHaScanner:
         rssi: _int,
         monotonic_time: _float,
     ) -> None:
-        """Update the RSSI of a known device and keep everything else."""
+        """
+        Update the RSSI of a known device and keep everything else.
+
+        Nothing was heard over the air, so the scanner's last detection and
+        the advertising interval stay as they are.
+        """
         info = BluetoothServiceInfoBleak.__new__(BluetoothServiceInfoBleak)
         info.device = prev_info.device
         info.name = prev_info.name
