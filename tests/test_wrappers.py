@@ -3101,6 +3101,46 @@ async def test_set_connection_params_with_backend(
 
 
 @pytest.mark.asyncio
+async def test_get_rssi_with_backend(
+    two_adapters: None,
+    enable_bluetooth: None,
+    install_bleak_catcher: None,
+) -> None:
+    """Test that get_rssi delegates to backend when it has the method."""
+    hci0_device_advs, cancel_hci0, cancel_hci1 = _generate_scanners_with_fake_devices()
+
+    class FakeBleakClientWithRSSI(BaseFakeBleakClient):
+        """Fake bleak client that supports get_rssi."""
+
+        connected = False
+        get_rssi = AsyncMock(return_value=-72)
+
+        async def connect(self, *args, **kwargs):
+            """Connect."""
+            self.connected = True
+            await asyncio.sleep(0)
+
+        @property
+        def is_connected(self) -> bool:
+            return self.connected
+
+    with patch(
+        "habluetooth.wrappers.get_platform_client_backend_type",
+        return_value=FakeBleakClientWithRSSI,
+    ):
+        ble_device = hci0_device_advs["00:00:00:00:00:01"][0]
+        client = bleak.BleakClient(ble_device)
+        # No backend is chosen before the first connect
+        assert await client.get_rssi() is None
+        await client.connect()
+
+        assert await client.get_rssi() == -72
+
+    cancel_hci0()
+    cancel_hci1()
+
+
+@pytest.mark.asyncio
 async def test_set_connection_params_with_bluez_mgmt(
     two_adapters: None,
     enable_bluetooth: None,

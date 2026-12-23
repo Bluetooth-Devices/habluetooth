@@ -436,6 +436,16 @@ class HaBleakClientWrapper(BleakClient):
                 type(self._backend).__name__,
             )
 
+    async def get_rssi(self) -> int | None:
+        """
+        Return the RSSI of the open connection in dBm.
+
+        Returns None if the backend cannot read it.
+        """
+        if self._backend is not None and hasattr(self._backend, "get_rssi"):
+            return await self._backend.get_rssi()
+        return None
+
     def set_disconnected_callback(
         self,
         callback: Callable[[BleakClient], None] | None,
